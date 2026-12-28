@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+
+# Paper PDF (kept locally, not part of the repo)
+ganesh2021.pdf
+*.pdf
