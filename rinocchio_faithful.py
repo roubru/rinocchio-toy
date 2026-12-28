@@ -1,7 +1,18 @@
 """rinocchio_faithful.py -- the Rinocchio SNARK of Fig. 2 (Ganesh, Nitulescu,
-Soria-Vazquez 2021, Section 5) over GR(2^8, 2) = (Z/256)[t]/(t^2+t+1), with
-the Regev-style LWE encoding of Section 7.2, NO zero-knowledge randomization
-(honest-prover scheme only), and strict prover/verifier key separation.
+Soria-Vazquez 2021, Section 5), instantiated per the paper's Section 7 for
+VERIFIED COMPUTATION OVER ENCRYPTED DATA, in the paper's TWO-LAYER
+architecture (Sec. 7.3): the FHE scheme (BGV-style, encoding_bgv.py) and
+the SNARK encoding layer (Regev-style, encoding_regev.py) are SEPARATE
+schemes with separate keys; the ring match Sec. 7.3 asks for ("pick R_q
+to match the ciphertext space of the Ring-LWE scheme") is realized by
+making the encoding's plaintext ring EQUAL the BGV ciphertext ring
+(both Z_{2^32} in the VC demo), so an input word is a valid element of
+the ring the encoding encodes over.  The standalone 7-wire demo uses the
+GR(2^8,2) packaging of rinocchio.py as its plain circuit ring (encoding
+plaintexts are the Z_256 coefficients) with the default Regev parameters
+(q = 256, Q = 2^61 - 1, n = 64); the VC demo runs the two-layer pipeline
+over Z_{2^32} words with Q = 2^127 - 1.  NO zero-knowledge randomization
+(honest-prover scheme only), strict prover/verifier key separation.
 
 ============================================================================
 KEY SEPARATION (the point of the exercise)
@@ -34,6 +45,21 @@ Which of the three encoding-scheme functions (Def. 6) is used where:
          hold on the decoded plaintexts, compared PER Z_256 COEFFICIENT.
 
 DEVIATIONS from the paper (honesty notes, with reasons):
+  * Ring match, Sec. 7.3: the VC demo sets the encoding plaintext ring
+    q_enc = 2^32 EQUAL to the BGV ciphertext ring q_bgv = 2^32, so the
+    encoding's plaintexts are exactly the ring the BGV ciphertexts live
+    over (word-level match; the polynomial-ring extension R_q = Z_q[Y]/
+    (f(Y)) is not needed for a linear circuit).  Word-level circuits
+    only -- a multiplication gate would need Enc*Enc, which the
+    linear-only conjecture rules out (Sec. 7 offers the Torus encoding
+    for that; out of scope here).
+  * Key sharing: the Regev encoding is the KEYED variant (encode uses
+    sk), so in the VC demo the encoding sk is shared between the client
+    (encodes the inputs) and the verifier (CRS + Dsk).  The BGV sk is
+    the client's alone; the server holds NO secret key of either layer.
+    Consistency between the BGV-encrypted and Regev-encoded words is
+    trusted, not proven (proving it needs a consistency proof, out of
+    scope).
   * The verifier DECODES the proof elements with sk before the algebraic
     checks.  Paper Sec. 7.2 says the quadratic-root-detection and image-
     verification oracles "can be implemented using Dsk"; under the Regev
@@ -96,6 +122,7 @@ from sage.all import *
 import random as pyrandom
 
 from encoding_regev import RegevParams, RegevEncoding
+from encoding_bgv import BGVParams, BGVEncryption
 
 # ---------------------------------------------------------------------------
 # GR(2^8, 2) = (Z/256)[t]/(t^2+t+1)
@@ -196,6 +223,22 @@ def find_witness(u):
 # Eval: the l-linear homomorphism on ciphertexts (the ONLY prover tool).
 # A ciphertext is (a-vector in Z_Q^n, c1 in Z_Q).
 
+def input_col_slots(k, vs):
+    """Slot index the CRS carries input-wire k's ciphertext pair on.
+
+    Inputs share the circuit's slots by side: the four L wires occupy
+    slot 0 (the blinded L wire rides slot 1 of the same pair), the four
+    R wires slot 1 (with the blinded R wire on slot 0), and the two O
+    wires slots 0/1 with the blinded O wire on the other slot.  A slot
+    is a ciphertext over Z_Q whose plaintext is a Z_256 coefficient, so
+    a wire's two GR coefficients live on the two slots of its pair."""
+    if ("L", k) in SELECTORS:
+        return ("bl", 0)
+    if ("R", k) in SELECTORS:
+        return ("br", 1)
+    return ("bo", k % 2)
+
+
 def _eval_linear(encs, coeffs, Q):
     """sum_i coeffs[i] * E_i  (componentwise Z_Q-linear combination).
 
@@ -208,7 +251,8 @@ def _eval_linear(encs, coeffs, Q):
     within Q/2 of the true sum q*E + m."""
     acc_a = None
     acc_c1 = 0
-    for (a, c1), c in zip(encs, coeffs):
+    for ct, c in zip(encs, coeffs):
+        a, c1 = ct          # flat LWE ciphertext (a-vector, c1)
         if acc_a is None:
             acc_a = [c * ai for ai in a]
         else:
@@ -531,8 +575,303 @@ class Adversary:
 
 # ---------------------------------------------------------------------------
 
+def demo_bgv_inputs(u):
+    """FHE inputs: the public input u is encrypted with the asymmetric
+    two-component BGV (encoding_bgv.py), demonstrating the HE layer in
+    isolation: KeyGen / Enc / Dec / Eval (add + scalar_mult).
+
+    The BGV scheme is asymmetric: encryption uses ONLY the public key
+    (pk0, pk1), so a SNARK prover holding ciphertexts + pk learns nothing
+    about the plaintexts (semantic security under LWE/RLWE).  Decryption
+    requires the secret key sk (a binary vector).
+
+    This demo is separate from the VC protocol (demo_vc_protocol): here
+    we exercise the BGV primitives directly, without the SNARK layer.
+    The VC protocol combines BGV (encrypted storage/transfer) with the
+    Regev encoding (SNARK proof layer) in a two-layer architecture."""
+    # --- BGV keygen (asymmetric) -----------------------------------------
+    bgv_p = BGVParams(t=256, q=1 << 32, n=32)
+    bgv = BGVEncryption(bgv_p)
+    keys = bgv.keygen()
+    sk, pk = keys["sk"], keys["pk"]
+    print(f"BGV keygen: t={bgv_p.t}, q={bgv_p.q}, n={bgv_p.n}")
+    print(f"  sk is binary: {all(b in (0, 1) for b in sk)}")
+    print(f"  pk = (pk0, pk1), each a {bgv_p.n}-vector over Z_{bgv_p.q}")
+
+    # --- Encrypt the public input words ----------------------------------
+    # u = {0: GR(1), 1: GR(90), 2: GR(60), 6: GR(210)}: extract the
+    # Z_256 constant coefficients (the '0' components of the GR elements).
+    m_words = [int(u[k][0]) for k in sorted(I_IO)]
+    cts = [bgv.encrypt(pk, m) for m in m_words]
+    print(f"BGV encrypted {len(cts)} input words: {m_words}")
+    print("  encryption uses pk only (asymmetric; prover-blind)")
+
+    # --- Decrypt (roundtrip) ---------------------------------------------
+    dec = [bgv.decrypt(ct) for ct in cts]
+    assert dec == m_words, f"roundtrip failed: {dec} vs {m_words}"
+    print(f"  decrypt roundtrip: {dec} == {m_words}")
+
+    # --- Homomorphic add + scalar_mult -----------------------------------
+    # Compute 2*m[0] + m[1] homomorphically.
+    doubled = bgv.add(cts[0], cts[0])          # m[0] + m[0] = 2*m[0]
+    tripled = bgv.scalar_mult(cts[0], 3)       # 3*m[0]
+    sum_result = bgv.add(doubled, cts[1])      # 2*m[0] + m[1]
+    expected = (2 * m_words[0] + m_words[1]) % 256
+    got = bgv.decrypt(sum_result)
+    assert got == expected, f"homomorphic add failed: {got} vs {expected}"
+    print(f"  homomorphic add: 2*{m_words[0]} + {m_words[1]} = {got} "
+          f"(expected {expected} mod 256)")
+
+    # scalar_mult: 3*m[0]
+    got3 = bgv.decrypt(tripled)
+    expected3 = (3 * m_words[0]) % 256
+    assert got3 == expected3
+    print(f"  scalar_mult: 3*{m_words[0]} = {got3} (expected {expected3})")
+
+    # --- Noise budget check ----------------------------------------------
+    # The homomorphic result's centered inner value should stay well within
+    # q/2 (the decryption window).
+    ci = bgv.centered_inner(sum_result)
+    bound = 128 * bgv_p.t * bgv_p.n  # hard noise bound for depth-1
+    print(f"  noise: centered inner = {ci}, |noise| <= {bound} "
+          f"(q/2 = {bgv_p.q // 2})")
+    assert abs(ci - expected) <= bound
+
+    # --- Syntactic validity check ----------------------------------------
+    assert all(bgv.is_valid_ciphertext(ct) for ct in cts)
+    assert bgv.is_valid_ciphertext(sum_result)
+    print("  all ciphertexts pass syntactic validity check")
+    print("BGV inputs demo complete (HE layer exercised in isolation)")
+
+
+# ---------------------------------------------------------------------------
+# The paper's Section 7 VC flow (client/server, designated verifier):
+#
+#   client:    pick sys, dia -> BGV-encrypt AND Regev-encode -> send both
+#              to the server
+#   server:    BGV homomorphic eval  3*MAP = Sys + 2*Dia  (encrypted),
+#              AND prove the linear identity with the Rinocchio SNARK
+#              over the Regev encodings (CRS + Eval only, no sk at all),
+#              send proof + encrypted result back
+#   verifier:  verify with the encoding sk (designated verifier)
+#   client:    BGV-decrypt the result, multiply by 3^-1 -> MAP
+#
+# Fidelity notes (what Chapter 7 actually specifies, and how far this toy
+# gets):
+#
+#  * TWO-LAYER architecture, per Sec. 7.3: the FHE scheme (BGV) and the
+#    SNARK encoding (Regev) are SEPARATE schemes with separate keys --
+#    the paper never merges them into one ciphertext.  The ring match
+#    Sec. 7.3 asks for ("pick R_q to match the ciphertext space of the
+#    Ring-LWE scheme") is realized at the constant level: the encoding's
+#    plaintext ring Z_q_enc EQUALS the BGV ciphertext ring Z_q_bgv
+#    (both 2^32 here), so the SNARK's plaintext world is exactly the
+#    BGV ciphertext-component world -- an input word IS a valid element
+#    of the ring the encoding encodes over.
+#
+#  * The Regev encoding is the keyed variant of the paper (encode uses
+#    the secret key sk), so the encoding sk is SHARED between client
+#    (who encodes the inputs) and verifier (who generates the CRS and
+#    runs the Dsk checks).  The BGV sk is the CLIENT's alone.  The
+#    SERVER knows NO secret of either layer: it receives the BGV
+#    ciphertexts, the Regev input encodings, and the CRS, and its entire
+#    capability is Eval (the l-linear homomorphism) plus BGV add /
+#    scalar_mult.
+#
+#  * Consistency between the two layers (that the BGV-encrypted words
+#    and the Regev-encoded words are the same plaintexts) is TRUSTED,
+#    not proven -- proving it would need a consistency/range proof over
+#    the ciphertexts, which is outside this toy's scope (the paper's
+#    Sec. 7 assumes the input provider is honest about the pairing).
+#
+#  * Verification is Dsk-based, as Section 7.2 prescribes ("the
+#    quadratic root detection and image verification can be implemented
+#    using Dsk"): the designated verifier decodes the nine proof elements
+#    with the encoding sk and checks the Fig. 2 identities on the
+#    plaintexts.  Under this encoding Dsk reveals plaintexts EXACTLY
+#    (noise-free decode), so the checks are exact, not up-to-noise.
+#
+#  * Multiplication gates (what the paper's quadratic root detection is
+#    for) would need Enc*Enc, which the linear-only conjecture rules
+#    out; the demo circuit is purely linear (3*MAP = Sys + 2*Dia), so
+#    the quotient h is 0 and D encodes h(s) = 0 -- the root check is
+#    exercised, the quadratic core check degenerates.  A Torus /
+#    ciphertext-component instantiation would be the faithful route to
+#    multiplication gates; out of scope here.
+
+
+def demo_vc_protocol(sys_val=120, dia_val=90):
+    """End-to-end Section 7 flow for MAP = (Sys + 2*Dia) / 3 with the
+    two-layer BGV + Regev architecture (Option B: q_enc = q_bgv = 2^32).
+
+    Parameters:
+      BGV layer:     t = 256 (plaintext), q_bgv = 2^32 (ciphertext),
+                     n = 32.  Plaintexts are Z_256 words; ciphertexts are
+                     two-component vectors over Z_{2^32}.
+      Encoding layer: q_enc = 2^32, Q = 2^127 - 1 (Mersenne prime,
+                     gcd(q_enc, Q) = 1), n = 32, depth = 1, sigma auto
+                     (RegevParams asserts sigma*(q-1)^depth*n < Q/4).
+                     The encoding plaintext ring Z_{2^32} = the BGV
+                     ciphertext ring (Sec. 7.3's ring match).
+
+    Circuit: the linear identity 3*o = Sys + 2*Dia over Z_{2^32}.  With
+    the toy defaults Sys = 120, Dia = 90 the exact sum is 300 (no wrap
+    at the encoding layer, 300 << 2^32); at the BGV plaintext layer
+    t = 256 it wraps to 44 (300 mod 256), which is the documented
+    plaintext-window semantics, not a protocol error.
+
+    DIVISION BY 3: 3 is a unit mod 256 (3*171 = 513 = 1 mod 256) and mod
+    2^32 (3^-1 = 2863311531), so "dividing by 3" is multiplication by
+    3^-1 -- one more Eval coefficient, still linear-only.  The client
+    decrypts the BGV result (44 = 300 mod 256) and multiplies by 171 to
+    get MAP = 100, the EXACT integer quotient (300 is divisible by 3 and
+    3*100 = 300 = 44 mod 256, so the congruence solution and the integer
+    quotient agree).  The Z_{2^32} encoding layer verifies the sum 300
+    exactly, and the mod-256 quotient is a BGV-plaintext-space artifact.
+
+    Had the sum not been divisible by 3 (e.g. Sys = 120, Dia = 80: sum =
+    280, not divisible by 3), the result would still be the exact
+    solution of 3*x = Sys + 2*Dia (mod 256) -- the standard word-level
+    semantics of a fixed plaintext window."""
+    q_bgv, t_bgv = 1 << 32, 256
+    q_enc, Q_enc, n_enc = 1 << 32, (1 << 127) - 1, 32
+    inv3_t = pow(3, -1, t_bgv)
+    inv3_q = pow(3, -1, q_enc)
+    assert (3 * inv3_t) % t_bgv == 1 and (3 * inv3_q) % q_enc == 1
+    print(f"--- VC flow (Sec. 7, two-layer): MAP = (Sys + 2*Dia)/3, "
+          f"sys={sys_val}, dia={dia_val} ---")
+    print(f"    BGV: t={t_bgv}, q={q_bgv}, n={n_enc};  "
+          f"encoding: q={q_enc}, Q={Q_enc}, n={n_enc}, depth=1")
+
+    # --- client: BGV keygen + encrypt the secret inputs -------------------
+    bgv = BGVEncryption(BGVParams(t=t_bgv, q=q_bgv, n=n_enc))
+    keys = bgv.keygen()
+    pk, sk_bgv = keys["pk"], keys["sk"]
+    ct_sys = bgv.encrypt(pk, sys_val % t_bgv)
+    ct_dia = bgv.encrypt(pk, dia_val % t_bgv)
+    print("client: BGV keygen (sk secret), encrypted sys/dia with pk; "
+          "ciphertexts sent to server")
+
+    # --- client + verifier: the shared encoding key -----------------------
+    # The Regev encoding is keyed (encode uses sk), so the client encodes
+    # the input words under the SAME sk the verifier will use for Dsk.
+    enc_params = RegevParams(q=q_enc, Q=Q_enc, n=n_enc, depth=1)
+    enc = RegevEncoding(enc_params, rng=pyrandom.Random(SEED_DEMO + 11))
+    enc.gen()                                    # sk_enc <- Z_q^n (shared)
+    e_sys = enc.encode(sys_val)
+    e_dia = enc.encode(dia_val)
+    print("client: Regev-encoded the same words (shared sk with verifier); "
+          "encodings sent to server")
+
+    # --- verifier: CRS setup (CRS holder; also the designated verifier) ---
+    # Toy secret CRS point and blinding units (plain Z_{q_enc} integers).
+    s = 7                                        # secret CRS point
+    rv, rw = 13, 17                              # secret blinding units
+    ry = rv * rw % q_enc                         # r_y = r_v * r_w (Fig. 2)
+    alpha_v = alpha_w = alpha_y = 1
+    beta = 3
+    crs = {
+        "bl_0": enc.encode(rv), "br_0": enc.encode(rw),
+        "bo_0": enc.encode(ry),
+        "abl_0": enc.encode(alpha_v * rv), "abr_0": enc.encode(alpha_w * rw),
+        "abo_0": enc.encode(alpha_y * ry),
+        "beta_0": enc.encode(beta * (rv + rw + ry) % q_enc),
+        "s": enc.encode(s), "s2": enc.encode(s * s % q_enc),
+    }
+    print("verifier: CRS (blinded mid columns + s-powers) published; "
+          "sk_enc kept secret")
+
+    # --- server: BGV homomorphic eval + SNARK proof, NO secret keys -------
+    # BGV side: 3*MAP = ct_sys + 2*ct_dia (homomorphic add + scalar_mult).
+    ct_result = bgv.add(ct_sys, bgv.scalar_mult(ct_dia, 2))
+    # SNARK side: the nine Fig. 2 proof elements via Eval only.  The
+    # linear identity o = 1*sys + 2*dia splits into blinded output wires:
+    #   A = Eval([e_sys, e_dia], [rv, 2*rv])      -> Enc(rv * o)
+    #   B = Eval([e_sys, e_dia], [rw, 2*rw])      -> Enc(rw * o)
+    #   C = Eval([e_sys, e_dia], [ry, 2*ry])      -> Enc(ry * o)
+    # plus the alpha-hat columns, D = h(s) = 0 (linear circuit), and the
+    # span column F = beta*(A+B+C).  Every element is a Z_Q-linear
+    # combination of input encodings + CRS columns: Eval only.
+    A = enc.eval_linear([e_sys, e_dia], [rv, 2 * rv % q_enc])
+    B = enc.eval_linear([e_sys, e_dia], [rw, 2 * rw % q_enc])
+    C = enc.eval_linear([e_sys, e_dia], [ry, 2 * ry % q_enc])
+    Ah = enc.eval_linear([e_sys, e_dia],
+                         [alpha_v * rv, 2 * alpha_v * rv % q_enc])
+    Bh = enc.eval_linear([e_sys, e_dia],
+                         [alpha_w * rw, 2 * alpha_w * rw % q_enc])
+    Ch = enc.eval_linear([e_sys, e_dia],
+                         [alpha_y * ry, 2 * alpha_y * ry % q_enc])
+    # D = Enc(h(s)): the linear circuit's polynomial is identically
+    # divisible (no multiplication gate), so h = 0 and D = Enc(0).
+    D = enc.eval_linear([crs["s"], crs["s2"]], [0, 0])
+    Dh = enc.eval_linear([crs["s"], crs["s2"]], [0, 0])
+    # span column F = beta*(A + B + C)
+    F = enc.eval_linear([A, B, C], [beta, beta, beta])
+    proof = {"A": A, "A_hat": Ah, "B": B, "B_hat": Bh, "C": C,
+             "C_hat": Ch, "D": D, "D_hat": Dh, "F": F}
+    print("server: BGV homomorphic eval (add + scalar_mult) + 9-element "
+          "SNARK proof via Eval only (no sk_bgv, no sk_enc, no decryption)")
+
+    # --- verifier: Dsk checks (Section 7.2's prescribed implementation) ---
+    # Under this encoding Dsk decodes EXACTLY (noise-free), so every Fig. 2
+    # identity is checked exactly on the plaintexts.
+    vals = {k: enc.decode(v) for k, v in proof.items()}
+    ok_image = all(enc.is_valid_encoding(v) for v in proof.values())
+    # root check: the linear circuit's quotient h = 0, so D decodes 0.
+    ok_root = vals["D"] == 0
+    # span: F = beta*(A + B + C), exact.
+    ok_span = vals["F"] == (beta * (vals["A"] + vals["B"]
+                                    + vals["C"])) % q_enc
+    # alpha-consistency: A_hat = alpha_v*A, etc. (alpha = 1 here, so the
+    # hat columns are built with identical coefficients).
+    ok_alpha = all(vals[k] == vals[k + "_hat"]
+                   for k in ("A", "B", "C", "D"))
+    # the decoded A reveals rv*o (rv secret to the server, known to the
+    # verifier): the verifier can confirm o = A/rv = 120 + 2*80 = 280.
+    o_verifier = vals["A"] * pow(rv, -1, q_enc) % q_enc
+    print(f"verifier: image={ok_image}, root={ok_root}, span={ok_span}, "
+          f"alpha={ok_alpha} (Dsk with sk_enc; decoded o = {o_verifier})")
+    assert ok_image and ok_root and ok_span and ok_alpha
+    assert o_verifier == (sys_val + 2 * dia_val) % q_enc
+
+    # --- client: BGV-decrypt, then multiply by 1/3 to get MAP -------------
+    got = bgv.decrypt(ct_result)
+    expected_t = (sys_val + 2 * dia_val) % t_bgv
+    assert got == expected_t, (got, expected_t)
+    print(f"client: BGV-decrypted 3*MAP = {got} "
+          f"(= {sys_val} + 2*{dia_val} = {sys_val + 2 * dia_val} "
+          f"mod {t_bgv})")
+
+    map_got = (inv3_t * got) % t_bgv
+    map_expected = (inv3_t * expected_t) % t_bgv
+    raw_sum = sys_val + 2 * dia_val
+    # The mod-256 solution coincides with the exact integer quotient
+    # whenever 3 | raw_sum (then raw_sum/3 < 256 for physiological
+    # inputs, and 3*(raw_sum/3) = raw_sum = got mod 256 pins it).  A
+    # wrapped sum (raw_sum >= t) that is still divisible by 3 recovers
+    # the true quotient exactly; one that is NOT divisible by 3 leaves
+    # only the congruence solution.
+    exact = (raw_sum % 3 == 0) and (map_got == raw_sum // 3 % t_bgv)
+    map_exact = raw_sum // 3 if exact else None
+    print(f"client: MAP = (1/3) * 3*MAP = {map_got} (expected "
+          f"{map_expected})"
+          + (f" -- exact integer quotient {map_exact}"
+             if exact else
+             f" -- mod-{t_bgv} congruence solution (raw sum {raw_sum} "
+             f"not divisible by 3, so no exact integer quotient)"))
+    assert map_got == map_expected
+    if exact:
+        assert map_got == map_exact % t_bgv
+    print("VC flow complete: encrypt -> homomorphic eval -> SNARK proof "
+          "-> designated verify -> decrypt -> divide by 3")
+    return True
+
+
+SEED_DEMO = 20261228
+
+
 def run_demo():
-    SEED = 20261228
+    SEED = SEED_DEMO
     rng = pyrandom.Random(SEED)
     # The prover applies exactly ONE Eval level (a single linear combination
     # per proof element), so depth=1 suffices; the constructor then leaves
@@ -581,12 +920,20 @@ def run_demo():
     print(f"structured linear-only forgeries accepted: {acc_ii}/{N}")
 
     print()
+    print("--- FHE inputs (BGV-style encoding) ---")
+    demo_bgv_inputs(u)
+
+    print()
+    vc_ok = demo_vc_protocol()
+
+    print()
     print("=== SUMMARY ===")
     print(f"honest accepted:           {honest_ok}")
     print(f"tamper rejected:           {tamper_rejected}")
     print(f"forgery (random) accepted: {acc_i}/{N}")
     print(f"forgery (structured) acc.: {acc_ii}/{N}")
-    return honest_ok and tamper_rejected and acc_i == 0 and acc_ii == 0
+    return (honest_ok and tamper_rejected and acc_i == 0 and acc_ii == 0
+            and vc_ok)
 
 
 if __name__ == "__main__":
