@@ -65,16 +65,23 @@ class RegevParams:
 
 
 class RegevEncoding:
-    """(Gen, Esk, Dsk, Eval, in_image) for the Regev-style encoding."""
+    """(Gen, Esk, Dsk, Eval, in_image) for the Regev-style encoding.
 
-    def __init__(self, params: RegevParams):
+    An optional `rng` can be injected for reproducible runs; by default the
+    global `random` module is used (unseeded, i.e. unpredictable)."""
+
+    def __init__(self, params: RegevParams, rng=None):
         self.p = params
         self.sk = None
+        self.rng = rng if rng is not None else random
+
+    def _randrange(self, n):
+        return self.rng.randrange(n)
 
     # -- Gen(1^kappa, Gamma) ---------------------------------------------------
     def gen(self):
         # Paper: s <- Z_q^n (secret key over the plaintext ring, not Z_Q).
-        self.sk = [random.randrange(self.p.q) for _ in range(self.p.n)]
+        self.sk = [self._randrange(self.p.q) for _ in range(self.p.n)]
         return {"sk": self.sk}, {"n": self.p.n, "Q": self.p.Q}
 
     # -- noise: chi_sigma(Z_q) ---------------------------------------------------
@@ -88,20 +95,26 @@ class RegevEncoding:
         sigma = self.p.sigma
         b = 64
         scale = 2.0 * sigma / (b ** 0.5)
-        lo = sum(random.randrange(2) for _ in range(b)) - b // 2
-        hi = sum(random.randrange(2) for _ in range(b)) - b // 2
+        lo = sum(self._randrange(2) for _ in range(b)) - b // 2
+        hi = sum(self._randrange(2) for _ in range(b)) - b // 2
         e = int(round((lo + hi) * scale))
         q = self.p.q
         # fold into [0, q) (e is periodic mod q for the purpose of q*e mod Q
         # only up to multiples of Q -- but q*e mod Q with e in [0,q) spans a
         # full q^2 window, still far below Q/2 for our parameters).
+        # NOTE: e is a POSITIVE integer in [0, q), so a linear combination
+        # with signed coefficients c_i accumulates noise sum_i c_i * q * e_i
+        # which may be NEGATIVE.  Callers building such combinations must
+        # keep the accumulated inner value signed and reduce mod Q only
+        # once at the very end: reducing per-term wraps each negative noise
+        # contribution separately and can flip the decoded plaintext by one.
         return e % q
 
     # -- Esk(m):  C = (<a>, <a,s> + q*e + m mod Q) ------------------------------
     def encode(self, m):
         p = self.p
         m = int(m) % p.q
-        a = [random.randrange(p.Q) for _ in range(p.n)]
+        a = [self._randrange(p.Q) for _ in range(p.n)]
         e = self._noise()
         inner = (sum(ai * si for ai, si in zip(a, self.sk))
                  + p.q * e + m) % p.Q
@@ -109,7 +122,8 @@ class RegevEncoding:
 
     # -- Dsk(C):  m = (c1 - <a,s>) mod q -----------------------------------------
     def decode(self, C):
-        """Exact decryption m = (c1 - <a,s>) mod q.  Regev decryption is
+        """Exact decryption m = (c1 - <a,s>) mod q, taken on the CENTERED
+        representative of the inner value.  Regev decryption is
         total (it succeeds for any ciphertext), so 'image verification' in
         the paper's sense is implemented by the verifier as: decode with sk
         and compare the plaintext against the claimed/plaintext-level value.
@@ -117,10 +131,21 @@ class RegevEncoding:
         ciphertexts but from the linear-only extractability conjecture
         ([GMNO18], [BISW17], [BISW18]): a forger who cannot compute Enc of
         the required value cannot make the extracted plaintext satisfy the
-        quadratic relation except with negligible probability."""
+        quadratic relation except with negligible probability.
+
+        Centering is REQUIRED for homomorphic correctness: a linear
+        combination with signed coefficients (e.g. GR multiplication
+        matrices with negative entries) has true inner value q*E + M that
+        can be NEGATIVE, while the ciphertext stores it in [0, Q).  Since
+        Q % q = 255 != 0, the [0, Q) representative of a negative true value
+        decodes to M - 1 (mod q) -- an off-by-one.  Whenever |q*E + M| < Q/2
+        (the noise budget's whole point) the centered representative IS the
+        true integer, so reducing it mod q recovers M exactly."""
         p = self.p
         a, c1 = C
         inner = (c1 - sum(ai * si for ai, si in zip(a, self.sk))) % p.Q
+        if inner >= (p.Q + 1) // 2:
+            inner -= p.Q
         return inner % p.q
 
     # -- quadratic root detection (Def. 6) ----------------------------------------
@@ -152,6 +177,39 @@ class RegevEncoding:
         the practical image-verification oracle used by the verifier."""
         m = self.decode(C)
         return expected_m is None or m == expected_m % self.p.q
+
+    # ---------------------------------------------------------------------------
+    # Extended interface used by rinocchio_faithful.py.  Additive only: the
+    # methods above keep their exact signatures and behaviour.
+
+    def is_valid_encoding(self, C):
+        """Structural image-verification oracle (Dsk-side): check that C is
+        syntactically a valid ciphertext for these parameters -- `a` in Z_Q^n
+        and c1 in Z_Q.  A ciphertext with an out-of-range component can never
+        be produced by Esk (nor by any Z_Q-linear combination of CRS
+        ciphertexts).  The *semantic* content of encoding validity is
+        carried by the linear-only/extractability conjecture ([GMNO18],
+        [BISW17/18]), not by this syntactic test."""
+        p = self.p
+        try:
+            a, c1 = C
+        except (TypeError, ValueError):
+            return False
+        if len(a) != p.n:
+            return False
+        return all(isinstance(ai, int) and 0 <= ai < p.Q for ai in a) \
+            and isinstance(c1, int) and 0 <= c1 < p.Q
+
+    def encode_many(self, ms):
+        """Independent encodings [Esk(m_1), ..., Esk(m_k)] -- fresh `a` and
+        fresh noise per element (as Esk does), NOT a homomorphic combination."""
+        return [self.encode(m) for m in ms]
+
+    def encode_pair(self, m0, m1):
+        """Two independent encodings of the two Z_q coefficients (m0, m1) of
+        one plaintext ring element (the paper's Ring-LWE-style extension:
+        N = 2 copies for a rank-2 GR(2^8,2) element)."""
+        return (self.encode(m0), self.encode(m1))
 
 
 def make_encoding(params: RegevParams):

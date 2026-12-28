@@ -26,7 +26,7 @@ import random
 
 from encoding_regev import RegevParams, RegevEncoding
 
-import rinocchio as R
+import rinocchio as R  # same folder (archive/)
 
 # --- GR(2^8,2) setup (reused from rinocchio.py) -----------------------------
 Qring = R.Q
