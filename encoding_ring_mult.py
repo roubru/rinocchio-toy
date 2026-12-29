@@ -118,7 +118,8 @@ Roles / keys
 
 import random
 
-from encoding_regev import RegevParams, RegevEncoding
+from encoding_regev import (LinearEvaluator, RegevParams,
+                            RegevEncoding)
 
 
 # ---------------------------------------------------------------------------
@@ -1050,3 +1051,266 @@ def _add_encoded(a, b, Q):
     homomorphism)."""
     return tuple(tuple((x + y) for x, y in zip(ct1, ct2))
                  for ct1, ct2 in zip(a, b))
+
+
+# ---------------------------------------------------------------------------
+# Session 2 (spec Sec. 4): explicit PUBLIC proving package and PRIVATE
+# verification package.  The public package holds only parameters, circuit
+# data, CRT ordering, gate points and encoded columns, and evaluates them
+# through the stateless LinearEvaluator.  The private package holds the
+# Regev decoding key, the secret evaluation point, the blinding units,
+# alpha/beta and the precomputed public-wire sigma evaluations.
+# ---------------------------------------------------------------------------
+
+class PublicProvingKey:
+    """Public, stateless proving material (spec Sec. 4).
+
+    Contains: the ring's public parameters (q, n, the CRT root ordering
+    and root-power tables), the QRP selector tables, the encoded columns
+    and the encoding modulus Q.  Holds NO Regev secret key, NO secret
+    evaluation point, NO blinding scalars and NO reference to the setup
+    or the Regev encoder -- a serialized copy of this object alone can
+    build every proof element through the stateless LinearEvaluator.
+
+    `cols` entries are (base, blinded) column pairs keyed by column name;
+    the alpha-blindings and the beta columns are precomputed during
+    setup (where the factors are available), so the prover never needs
+    the blinding scalar to build any proof element.
+    """
+
+    def __init__(self, ring_q, ring_n, roots, cols, qrp, Q,
+                 fhat_twins=None):
+        self.ring_q = ring_q
+        self.ring_n = ring_n
+        # TRANSITIONAL (remove in Session 3): alpha-blind twins of the
+        # beta columns, precomputed at setup so F_hat needs no
+        # prover-side access to alpha.
+        self.fhat_twins = fhat_twins or {}
+        # PUBLIC CRT ordering: the n roots of Y^n + 1 (all public data).
+        self.roots = tuple(roots)
+        self.POWT = []
+        for r in self.roots:
+            row = [1] * ring_n
+            for i in range(1, ring_n):
+                row[i] = row[i - 1] * r % ring_q
+            self.POWT.append(row)
+        self.qrp = qrp
+        self.cols = cols
+        self.Q = Q
+        self.evaluator = LinearEvaluator(RegevParams(q=ring_q, Q=Q,
+                                                     n=ring_n))
+
+    def crt_coords(self, el):
+        """CRT coordinates of a public ring element (table lookup)."""
+        q, n = self.ring_q, self.ring_n
+        return [sum(c * self.POWT[k][i] for i, c in enumerate(el)) % q
+                for k in range(n)]
+
+    # -- public linear combinations ----------------------------------------
+    def eval_gate_combo(self, col_names, gate_coeffs):
+        """Plain per-slot combination of the named columns (public data
+        only): column g's coefficient in slot c is gate_coeffs[g][c]."""
+        columns = [self.cols[name][0] for name in col_names]
+        return self.evaluator.eval_slotwise(columns, gate_coeffs)
+
+    def gate_side_coeffs(self, side, wire_coords, side_wires):
+        """Per-gate plain coefficients of one side's wire polynomial
+        (same math as RingMultProver._gate_side_coeffs)."""
+        qrp = self.qrp
+        out = []
+        for g in range(qrp.N_GATES):
+            row = [0] * self.ring_n
+            for k in side_wires:
+                cg = qrp.sel_value(side, k, g)
+                if cg:
+                    wc = wire_coords[k]
+                    row = [(x + cg * y) % qrp.ring.q
+                           for x, y in zip(row, wc)]
+            out.append(row)
+        return out
+
+
+class PrivateVerificationKey:
+    """Private verification material (spec Sec. 4): the Regev decoding
+    key object, the secret evaluation point, the blinding units, alpha
+    and beta, and the verifier-side precomputed public data (sigma
+    evaluations, r_side coordinates).  Never shared with the prover;
+    the BGV secret stays solely with the client's BGV object."""
+
+    def __init__(self, setup):
+        self.enc = setup.enc                    # holds sk (verifier)
+        self.s = setup.s                        # secret evaluation point
+        self.r_v = setup.r_v
+        self.r_w = setup.r_w
+        self.r_y = setup.r_y
+        self.alpha = setup.alpha
+        self.beta = setup.beta
+        self.ring = setup.ring
+        self.qrp = setup.qrp
+        # verifier-side precomputed public-wire data
+        self._sigma_cache = {}
+
+    def _sigma_eval(self, coord, g):
+        """sigma_g(s) in CRT coordinate `coord` (same math as
+        RingMultSetup._sigma_eval, evaluated from private state)."""
+        sv = self.ring.eval_at(self.s, coord)
+        return sum(b * pow(sv, i, self.ring.q)
+                   for i, b in enumerate(self.qrp.basis(coord)[g])) \
+            % self.ring.q
+
+    def verifier(self):
+        """RingMultVerifier bound to this private key (duck-typed in
+        place of the setup object: it reads ring, qrp, s, r_v, r_w, r_y,
+        enc and the sigma evaluations -- all private-side data)."""
+        v = RingMultVerifier.__new__(RingMultVerifier)
+        v.setup = self
+        v.enc = self.enc
+        return v
+
+
+class RingMultSplitSetup:
+    """Wraps a RingMultSetup and exposes the split key material:
+    `public_key` (PublicProvingKey, serializable data) and
+    `private_key` (PrivateVerificationKey).
+
+    The public key duplicates only public columns: base columns plus the
+    precomputed alpha-blind and beta columns (as blinded pairs the
+    prover can combine directly).  The private key duplicates the
+    secret-bearing state; the setup object itself is only a factory.
+    """
+
+    def __init__(self, setup: RingMultSetup):
+        self._setup = setup
+        # Public column table: every prover-visible column becomes a
+        # (base, alpha-blinded) pair.  The setup computed both, so the
+        # prover never needs the blinding scalar at proof time.
+        n_gates = setup.qrp.N_GATES
+        base_names = ["s0", "s1", "s2"]
+        base_names += [f"{side}_{g}" for g in range(n_gates)
+                       for side in ("L", "R", "O")
+                       if any(setup.qrp.sel_value(side, k, g)
+                              for k in range(setup.qrp.N_WIRES))]
+        base_names += [f"beta_{g}" for g in range(n_gates)]
+        blinded_of = {"s0": "a_s0", "s1": "a_s1", "s2": "a_s2"}
+        cols = {}
+        for name in base_names:
+            if name.startswith("beta_"):
+                # the beta columns already carry the beta*alpha factor
+                # (legacy construction); the F_hat twins are precomputed
+                # separately below and the base column serves both uses.
+                cols[name] = (setup.cols[name], setup.cols[name])
+                continue
+            twin = blinded_of.get(name, "a" + name)
+            cols[name] = (setup.cols[name], setup.cols[twin])
+        # TRANSITIONAL (remove in Session 3): the legacy beta columns
+        # carry beta*alpha (built through the alpha-scalar helper) and
+        # the legacy verifier derives the common ratio from the proof.
+        # Precompute the extra alpha-blind twins of the beta columns so
+        # the prover needs no prover-side access to alpha for F_hat.
+        fhat_twins = {}
+        for g in range(n_gates):
+            fhat_twins[f"beta_{g}"] = setup._blind(
+                setup.cols[f"beta_{g}"], scalar=setup.alpha)
+        self.public_key = PublicProvingKey(
+            setup.ring.q, setup.ring.n, setup.ring.roots, cols,
+            setup.qrp, setup.enc.p.Q, fhat_twins)
+        # public gate points travel with the package as COEFFICIENT rows
+        # (derivable public data; serialization reads them from here)
+        setup.qrp._gate_pts_coords = [list(g) for g in setup.qrp.gate_points]
+        self.private_key = PrivateVerificationKey(setup)
+
+
+class SplitRingMultProver:
+    """Prover over the PUBLIC package only (spec Sec. 4): built from a
+    PublicProvingKey and the two ciphertexts.  Stateless -- it keeps no
+    setup, no secret key and no secret point, and never reads alpha:
+    every blinded column was precomputed during setup."""
+
+    SIDE_WIRES = {"L": (0, 1), "R": (2, 3), "O": (4, 5, 6, 7)}
+
+    def __init__(self, public_key: PublicProvingKey):
+        self.pk = public_key
+
+    def tensor_product(self, ct, ctp):
+        """The raw three-component tensor product over R (negacyclic)."""
+        q, n = self.pk.ring_q, self.pk.ring_n
+        c0, c1 = ct
+        c0p, c1p = ctp
+        d0 = _negacyclic_mul(c0, c0p, q, n)
+        d2 = _negacyclic_mul(c1, c1p, q, n)
+        d1 = tuple((x + y) % q for x, y in zip(
+            _negacyclic_mul(c0, c1p, q, n),
+            _negacyclic_mul(c1, c0p, q, n)))
+        return d0, d1, d2
+
+    def build_proof(self, ct, ctp, witness_w=None):
+        """Returns (proof, d0, d1, d2); the proof dict has the nine
+        element names L, L_hat, R, R_hat, O, O_hat, D, D_hat, F in the
+        same wire format the legacy prover produces, so the existing
+        verifier and tests keep working."""
+        pk = self.pk
+        qrp = pk.qrp
+        n, q = pk.ring_n, pk.ring_q
+        d0, d1, d2 = self.tensor_product(ct, ctp)
+        w = (_negacyclic_mul(ct[0], ctp[1], q, n)
+             if witness_w is None else witness_w)
+        wires = [ct[0], ct[1], ctp[0], ctp[1], d0, d1, d2, w]
+        wire_coords = [pk.crt_coords(el) for el in wires]
+        # prover-side witness check (diagnostic; the verifier re-checks)
+        for c in range(n):
+            res = qrp.gate_residuals(c, [wc[c] for wc in wire_coords])
+            if any(x % q for x in res):
+                raise ValueError("witness does not satisfy the QRP")
+        h_coords = [qrp.quotient(c, [wc[c] for wc in wire_coords])
+                    for c in range(n)]
+        deg = max(len(hc) for hc in h_coords) - 1
+        cols = pk.cols
+        proof = {}
+        for name in ("L", "R", "O"):
+            gate_coeffs = pk.gate_side_coeffs(
+                name, wire_coords, self.SIDE_WIRES[name])
+            names = [f"{name[0]}_{g}" for g in range(qrp.N_GATES)]
+            # the setup precomputed each side's blinded columns, so no
+            # prover-side access to the blinding scalar is needed here
+            proof[name] = pk.evaluator.eval_slotwise(
+                [cols[nm][0] for nm in names], gate_coeffs)
+            proof[name + "_hat"] = pk.evaluator.eval_slotwise(
+                [cols[nm][1] for nm in names], gate_coeffs)
+        # D / D_hat: the s-power columns and their precomputed blinded
+        # twins, combined with the per-slot H coefficients.
+        for key in ("D", "D_hat"):
+            out = []
+            for c in range(n):
+                hc = h_coords[c]
+                columns = [cols[f"s{i}"][0 if key == "D" else 1][c]
+                           for i in range(deg + 1)]
+                coeffs = [(hc[i] if i < len(hc) else 0)
+                          for i in range(deg + 1)]
+                out.append(pk.evaluator.eval_linear(columns, coeffs))
+            proof[key] = tuple(out)
+        # F / F_hat: the beta columns and the precomputed alpha-blind
+        # twins of those columns, combined with plain coefficient 1 in
+        # every slot (no prover-side alpha access anywhere).
+        beta_names = [f"beta_{g}" for g in range(qrp.N_GATES)]
+        ones = [[1] * n for _ in beta_names]
+        proof["F"] = pk.evaluator.eval_slotwise(
+            [cols[nm][0] for nm in beta_names], ones)
+        proof["F_hat"] = pk.evaluator.eval_slotwise(
+            [pk.fhat_twins[nm] for nm in beta_names], ones)
+        return proof, d0, d1, d2
+
+
+def _negacyclic_mul(f, g, q, n):
+    out = [0] * n
+    for i, fi in enumerate(f):
+        if fi == 0:
+            continue
+        for j, gj in enumerate(g):
+            if gj == 0:
+                continue
+            k = i + j
+            if k < n:
+                out[k] += fi * gj
+            else:
+                out[k - n] -= fi * gj
+    return tuple(x % q for x in out)

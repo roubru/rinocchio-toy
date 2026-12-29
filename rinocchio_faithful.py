@@ -119,6 +119,8 @@ on the mid columns are unknown secret-unit multiples of L5(s), 0 and O5(s)
 only the tiny honest witness image there.
 """
 
+import os
+
 from sage.all import *
 # `random` must NOT be shadowable by Sage's global namespace (sage.all
 # exports a `random` function), so the stdlib module is aliased.
@@ -700,7 +702,8 @@ def demo_cardiac_output(sv=70, hr=72):
     the verified three-component ciphertext directly."""
     from encoding_regev import RegevParams
     from encoding_ring_mult import (CiphertextRing, RingMultSetup,
-                                    RingMultProver, RingMultVerifier)
+                                    RingMultSplitSetup, SplitRingMultProver)
+    import ring_mult_keys
 
     t = 1 << 16
     qb = 72057594037928897            # prime, 1 (mod 64)
@@ -720,15 +723,21 @@ def demo_cardiac_output(sv=70, hr=72):
     c_hr = bgv.encrypt(pk, hr)
 
     # Trusted setup (verifier side): CRS for the ring-multiplication
-    # QRP over R_q = Z_q[Y]/(Y^n + 1).
-    rng = pyrandom.Random(20261228)
+    # QRP over R_q = Z_q[Y]/(Y^n + 1), with FRESH system-backed
+    # randomness (no fixed seed; secrets never logged).
+    rng = pyrandom.Random(int.from_bytes(os.urandom(32), "big"))
     ring = CiphertextRing(qb, n, rng=rng)
     params = RegevParams(q=qb, Q=Q, n=n, depth=2, sigma=1, lin_coeffs=qb)
     setup = RingMultSetup(ring, params, rng)
-    prover = RingMultProver(setup)
-    verifier = RingMultVerifier(setup)
+    split = RingMultSplitSetup(setup)
+    # The server receives ONLY the serialized public package.
+    pub_text = ring_mult_keys.serialize_proving_key(split.public_key)
+    prover = SplitRingMultProver(
+        ring_mult_keys.parse_proving_key(pub_text, qb, n, Q))
+    verifier = split.private_key.verifier()
     print(f"  CRS: {len(setup.cols)} blinded columns over "
-          f"{setup.qrp.N_GATES} gate points; alpha = {setup.alpha}")
+          f"{setup.qrp.N_GATES} gate points (public package "
+          f"{len(pub_text)} bytes; secrets stay verifier-side)")
 
     # Server: keyless raw tensor product + genuine Rinocchio proof.
     proof, d0, d1, d2 = prover.build_proof(c_sv, c_hr)
@@ -736,9 +745,12 @@ def demo_cardiac_output(sv=70, hr=72):
           f"(d0, d1, d2) and a {len(proof)}-element Rinocchio proof "
           f"(no secret key)")
 
-    # Client: verify FIRST, decrypt only the verified product.
+    # Client: verify FIRST, decrypt only the verified product (explicit
+    # branch -- works even with python -O).
     ok = verifier.verify(c_sv, c_hr, d0, d1, d2, proof)
-    assert ok, "Rinocchio verification failed"
+    if not ok:
+        raise SystemExit("Rinocchio verification FAILED -- refusing "
+                         "to decrypt")
     print("  client verifies the Rinocchio proof: OK")
 
     sk = bgv.sk

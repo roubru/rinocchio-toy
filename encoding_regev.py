@@ -87,6 +87,49 @@ class RegevParams:
             "increase Q or reduce depth/coefficients for these params"
 
 
+class LinearEvaluator:
+    """Stateless PUBLIC linear evaluator over Regev encodings (spec
+    Sec. 4).  Holds only the public parameters (q, Q, n) and the encoded
+    columns it combines -- never a secret key, never a setup reference,
+    never a closure over private data.
+
+    eval_linear(columns, coeffs) computes Enc(sum_i c_i m_i) with public
+    Z_Q coefficients c_i: the encoding's additive homomorphism applied
+    slotwise, additions and scalar multiplications only (linear-only;
+    never Enc * Enc)."""
+
+    def __init__(self, params: RegevParams):
+        self.p = params
+
+    def eval_linear(self, columns, coeffs):
+        p = self.p
+        if len(columns) != len(coeffs):
+            raise ValueError("columns and coeffs must have equal length")
+        acc_a = None
+        acc_c1 = 0
+        for col, c in zip(columns, coeffs):
+            a, c1 = col
+            if len(a) != p.n:
+                raise ValueError("slot vector has wrong dimension")
+            if not (0 <= c < p.Q):
+                raise ValueError("coefficient out of Z_Q range")
+            if acc_a is None:
+                acc_a = [(c * ai) % p.Q for ai in a]
+            else:
+                acc_a = [(x + c * y) % p.Q for x, y in zip(acc_a, a)]
+            acc_c1 = (acc_c1 + c * c1) % p.Q
+        return (tuple(acc_a), acc_c1)
+
+    def eval_slotwise(self, columns, coeff_rows):
+        """Per-slot public combination over n-slot encoded ring elements:
+        columns[c] is the c-th slot of each column and coeff_rows[i][c]
+        the plain coefficient of column i in slot c (reduced mod Q)."""
+        return tuple(self.eval_linear([col[c] for col in columns],
+                                      [r[c] % self.p.Q
+                                       for r in coeff_rows])
+                     for c in range(self.p.n))
+
+
 class RegevEncoding:
     """(Gen, Esk, Dsk, Eval, in_image) for the Regev-style encoding.
 

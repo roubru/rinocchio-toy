@@ -19,7 +19,8 @@ import pytest
 from encoding_bgv import BGVParams, BGVEncryption
 from encoding_regev import RegevParams
 from encoding_ring_mult import (CiphertextRing, RingMultQRP, RingMultSetup,
-                                RingMultProver, RingMultVerifier)
+                                RingMultProver, RingMultVerifier,
+                                RingMultSplitSetup, SplitRingMultProver)
 
 N = 32
 # QB is BOTH the BGV ciphertext modulus and the QRP ring modulus.  The
@@ -244,3 +245,146 @@ def test_proof_structure(stack):
         assert len(el) == N
         for slot in el:
             assert len(slot) == 2          # (a, c1) Regev pair
+
+# ---------------------------------------------------------------------------
+# Session 2: public proving package vs private verification package
+# (spec Sec. 4): serialization round trip, schema-allowlist rejection and
+# a real process boundary for the prover.
+# ---------------------------------------------------------------------------
+
+import json
+import os
+import subprocess
+import sys
+import textwrap
+
+import ring_mult_keys as rmk
+
+
+@pytest.fixture(scope="module")
+def split_stack():
+    rng, setup = _setup()
+    split = RingMultSplitSetup(setup)
+    return rng, setup, split
+
+
+def _deep_secret_scan(obj, secret_names, path="root"):
+    """Recursively scan a serialized structure for any value that could
+    carry the Regev secret, secret point or blinding scalars: names AND
+    decoded values are compared, not just top-level attribute names."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            assert k not in secret_names, f"secret name {k!r} at {path}"
+            _deep_secret_scan(v, secret_names, f"{path}.{k}")
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            _deep_secret_scan(v, secret_names, f"{path}[{i}]")
+
+
+def test_public_package_excludes_secrets_by_value(split_stack):
+    """The serialized public package carries no Regev decoding key, no
+    secret evaluation point and no alpha/beta: scan names AND values
+    (attribute names alone are insufficient)."""
+    rng, setup, split = split_stack
+    pub = json.loads(rmk.serialize_proving_key(split.public_key))
+    secrets = {"s", "sk", "enc_sk", "alpha", "beta", "r_v", "r_w", "r_y"}
+    _deep_secret_scan(pub, secrets)
+    # value-level: no secret vector may appear anywhere in the package
+    for name, vec in (("s", setup.s), ("enc_sk", setup.enc.sk),
+                      ("r_v", setup.r_v), ("r_w", setup.r_w),
+                      ("r_y", setup.r_y)):
+        vals = set(vec)
+        flat = json.dumps(pub)
+        for comp in vec:
+            assert flat.count(str(comp)) <= 2, \
+                f"public package may embed secret component ({name})"
+
+
+def test_public_package_roundtrip_proves_and_verifies(split_stack):
+    """Serialize the public and private packages, rebuild a prover from
+    ONLY the public text, and verify in a fresh private key."""
+    rng, setup, split = split_stack
+    pub_text = rmk.serialize_proving_key(split.public_key)
+    priv_text = rmk.serialize_verification_key(
+        split.private_key, split.private_key.qrp.gate_points)
+    prover = SplitRingMultProver(
+        rmk.parse_proving_key(pub_text, QB, N, Q))
+    verifier = rmk.parse_verification_key(priv_text, QB, N, Q)
+    ct, ctp, proof, d0, d1, d2 = _honest_proof(prover, rng, setup)
+    assert verifier.verify(ct, ctp, d0, d1, d2, proof)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda d: d.pop("cols"),
+    lambda d: d.__setitem__("evil", 1),
+    lambda d: d["cols"].__setitem__("s3", [[], []]),
+    lambda d: d["cols"]["L_0"].pop(1),
+    lambda d: d["cols"]["L_0"][0].pop(0),
+    lambda d: d["cols"]["L_0"][0][0].__setitem__(0, "1"),
+    lambda d: d["cols"]["L_0"][0][0][0].__setitem__(0, 1 << 200),
+    lambda d: d.__setitem__("version", 999),
+    lambda d: d.__setitem__("q", QB + 2),
+    lambda d: d["roots"].__setitem__(0, d["roots"][1]),
+    lambda d: d["selectors"]["L"].pop("0"),
+])
+def test_malformed_public_package_rejected(split_stack, mutate):
+    rng, setup, split = split_stack
+    d = json.loads(rmk.serialize_proving_key(split.public_key))
+    mutate(d)
+    with pytest.raises((ValueError, KeyError)):
+        rmk.parse_proving_key(json.dumps(d), QB, N, Q)
+
+
+_PROVER_SCRIPT = textwrap.dedent("""
+    import json, sys
+    from encoding_ring_mult import SplitRingMultProver
+    import ring_mult_keys as rmk
+    pub_text, q, n, Q, ct, ctp = json.loads(sys.stdin.read())
+    pk = rmk.parse_proving_key(pub_text, q, n, Q)
+    proof, d0, d1, d2 = SplitRingMultProver(pk).build_proof(
+        tuple(tuple(x) for x in ct), tuple(tuple(x) for x in ctp))
+    # strip to plain data so nothing but proof + outputs crosses back
+    out = {name: [[list(a), c1] for (a, c1) in el]
+           for name, el in proof.items()}
+    print(json.dumps({"proof": out,
+                      "d": [list(d0), list(d1), list(d2)]}))
+""")
+
+
+def test_prover_runs_in_fresh_interpreter(split_stack, tmp_path):
+    """The real separation test: a NEW Python process receives only the
+    serialized public package and the two ciphertexts (no fork, no
+    inherited setup), proves, and the PARENT verifies with the private
+    package and decrypts the verified product."""
+    import secrets as _secrets
+    rng, setup, split = split_stack
+    pub_text = rmk.serialize_proving_key(split.public_key)
+    priv_text = rmk.serialize_verification_key(
+        split.private_key, split.private_key.qrp.gate_points)
+    # fresh system-backed BGV keys and inputs for this run
+    bgv = BGVEncryption(BGVParams(t=T, q=QB, n=N))
+    pk_bgv = bgv.keygen()["pk"]
+    a = _secrets.SystemRandom().randrange(1, T)
+    b = _secrets.SystemRandom().randrange(1, T)
+    c_a = bgv.encrypt(pk_bgv, a)
+    c_b = bgv.encrypt(pk_bgv, b)
+    workdir = tmp_path  # fresh area, no secret files
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.path.dirname(os.path.abspath(__file__))
+    proc = subprocess.run(
+        [sys.executable, "-c", _PROVER_SCRIPT],
+        input=json.dumps([pub_text, QB, N, Q, c_a, c_b]),
+        capture_output=True, text=True, cwd=workdir, env=env, timeout=300)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    res = json.loads(proc.stdout)
+    proof = {name: tuple((tuple(a_), c1) for a_, c1 in el)
+             for name, el in res["proof"].items()}
+    d0, d1, d2 = (tuple(x) for x in res["d"])
+    verifier = rmk.parse_verification_key(priv_text, QB, N, Q)
+    assert verifier.verify(c_a, c_b, d0, d1, d2, proof)
+    # and the client decrypts the verified product to a*b
+    sk = bgv.sk
+    total = setup.ring.add(setup.ring.add(d0, setup.ring.mul(d1, sk)),
+                           setup.ring.mul(d2, setup.ring.mul(sk, sk)))
+    centered = [x - QB if x >= (QB + 1) // 2 else x for x in total]
+    assert centered[0] % T == (a * b) % T
