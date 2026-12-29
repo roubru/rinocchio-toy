@@ -28,10 +28,13 @@ scheme tables → **Parameters at a glance**.
 
 | File | Role |
 |---|---|
-| [rinocchio_faithful.py](rinocchio_faithful.py) | Main demo: the Fig. 2 SNARK (7-wire GR(2⁸,2) circuit, honest proof / tamper rejection / open-set forgery), the standalone BGV demo, and the two-layer VC protocol (MAP over encrypted inputs) |
+| [rinocchio_faithful.py](rinocchio_faithful.py) | Main demo: the Fig. 2 SNARK (7-wire GR(2⁸,2) circuit, honest proof / tamper rejection / open-set forgery), the standalone BGV demo, the **Stage-A cardiac-output demo** (encrypted CO = SV·HR with a genuine Rinocchio proof of the ciphertext multiplication), and the two-layer VC protocol (MAP over encrypted inputs) |
 | [encoding_regev.py](encoding_regev.py) | The Regev-style encoding of Sec. 7.2: keyed LWE encoding with exact `q`-scaled decoding, `l`-linear `Eval`, `Dsk` oracles (decode, image check). Deliberately **no** homomorphic multiplication (linear-only) |
-| [encoding_bgv.py](encoding_bgv.py) | Asymmetric two-component BGV-style FHE (Bitdefender-2023 notation): `KeyGen`/`Enc`/`Dec`/`Eval` with `add` + `scalar_mult`; true uniform randomness via the OS CSPRNG for all fresh secrets, small centered-binomial noise |
-| [test_bgv.py](test_bgv.py) | pytest suite for the BGV scheme (roundtrip over all 256 plaintexts, key separation, homomorphic ops incl. wrap, noise budget, ciphertext validity) |
+| [encoding_bgv.py](encoding_bgv.py) | Asymmetric two-component BGV-style FHE (Bitdefender-2023 notation) over `Z_q[X]/(Xⁿ+1)`: `KeyGen`/`Enc`/`Dec`/`Eval` with `add` + `scalar_mult` + relinearized `multiply`; messages are arbitrary plaintext ring elements (integers = constant polynomial); true uniform randomness via the OS CSPRNG for all fresh secrets, small centered-binomial noise |
+| [encoding_ring_mult.py](encoding_ring_mult.py) | **Stage A**: the QRP for raw BGV ciphertext multiplication (paper Sec. 5 + 7.3 + App. D) — `CiphertextRing` (negacyclic `Z_q[X]/(Xⁿ+1)` ops, `find_qb`), `RingMultSetup`/`RingMultProver`/`RingMultVerifier` with the tensor-product witness gates, Fig. 2-style blinded proof, and verification equations |
+| [test_bgv.py](test_bgv.py) | pytest suite for the BGV scheme (roundtrip over all 256 plaintexts, key separation, homomorphic ops incl. wrap, multiplicative roundtrip + noise budget, depth-2 chains, ciphertext validity) |
+| [test_ring_mult.py](test_ring_mult.py) | pytest suite for the Stage-A ring-multiplication proof (honest accept, decrypt to 5040, random plaintext pairs, tamper rejection on inputs/`d0`/`d1`/`d2`/coefficients/proof elements, bad witness, divisibility `V·W − Y = H·T`, keyless prover) |
+| [smoke_ring_mult.py](smoke_ring_mult.py) | Manual harness for the Stage-A proof: honest roundtrip, 15 tamper rejections, bad-witness rejection, random pairs |
 | `archive/` | Earlier exploratory implementations kept for history (superseded by the files above) |
 
 ## Running
@@ -40,8 +43,11 @@ scheme tables → **Parameters at a glance**.
 # demos (needs Sage — the circuit ring GR(2^8,2) uses Sage polynomial rings)
 python3 rinocchio_faithful.py
 
-# BGV unit tests
-python3 -m pytest test_bgv.py -v
+# unit tests
+python3 -m pytest test_bgv.py test_ring_mult.py -v
+
+# manual Stage-A harness (honest roundtrip + 15 tamper rejections + random pairs)
+python3 smoke_ring_mult.py
 ```
 
 ## The two encoding schemes and their three Def. 6 functions
@@ -70,9 +76,9 @@ The three Def. 6 functions map onto the protocol as follows:
 | Function | Definition | Notes |
 |---|---|---|
 | `KeyGen` | `s ←$ {0,1}^n`, `a ←$ Z_q`, `e ←$ chi`; `pk = (a·s + t·e, −a)` | binary secret, uniform public part, small noise; asymmetric — encryption needs only `pk` |
-| `Enc(m)` | `u ←$ {0,1}^n`, `e0, e1 ←$ chi`; `c0 = pk0·u + t·e0 + m`, `c1 = pk1·u + t·e1` | prover-blind: a key-less server learns nothing about `m` |
-| `Dec(c)` | `m' = (c0 + c1·s) mod t` | requires the secret key; plaintext window `t` |
-| `Eval` | `add`: componentwise; `scalar_mult`: scale both components | noise grows linearly; multiplication intentionally absent (needs relinearization + modulus switching, unused by the linear demo circuits) |
+| `Enc(m)` | `m(X) ← R_t` any plaintext ring element (an integer is the constant polynomial); `u ←$ {0,1}^n`, `e0, e1 ←$ chi`; `c0 = pk0·u + t·e0 + m`, `c1 = pk1·u + t·e1` | prover-blind: a key-less server learns nothing about `m` |
+| `Dec(c)` | `m' = (c0 + c1·s) mod t`, all coefficients | requires the secret key; plaintext window `t` |
+| `Eval` | `add`: componentwise; `scalar_mult`: scale both components; `multiply`: negacyclic tensor product + relinearization via a public key `evk` | add/scalar noise grows linearly; multiplication folds the 3-component tensor product back to 2 components with a public switch key (no secret needed at the server) |
 
 ## Parameters at a glance
 
@@ -89,7 +95,22 @@ The three Def. 6 functions map onto the protocol as follows:
 **Demo 2 — standalone BGV:** `t = 256` (plaintext), `q = 2³²`
 (ciphertext), `n = 32`.
 
-**Demo 3 — two-layer VC protocol:**
+**Demo 3 — cardiac output, Stage A (verified encrypted multiplication):**
+
+| Parameter | Value | Meaning |
+|---|---|---|
+| BGV/QRP plaintext `t` | `2¹⁶` | `SV`, `HR`, `CO` all fit; plaintext window |
+| BGV/QRP ciphertext `q` | `72057594037928897` (`find_qb(32, 56)`, prime ≡ 1 mod 64, ≈ `2⁵⁶`) | doubles as the QRP ring modulus |
+| Ring `n` | `32` | negacyclic length |
+| Encoding `Q` | `2¹⁹⁰ + 51` | Regev ciphertext modulus; the window for the blinding combinations |
+| Encoding `depth` / `sigma` | `2` / `1` | explicit small noise; budget asserted by `RegevParams` |
+| `alpha` | random `< Q/(8·K·q²)`, `K = 128` | window-safe blinding scalar (see Demo 3 below) |
+
+Three distinct moduli, kept separate throughout: `t = 2¹⁶` (BGV
+plaintext), `q = 2⁵⁶`-ish (BGV ciphertext = QRP ring), `Q ≈ 2¹⁹⁰`
+(outer Regev encoding ciphertext).
+
+**Demo 4 — two-layer VC protocol:**
 
 | Parameter | Value | Meaning |
 |---|---|---|
@@ -100,7 +121,7 @@ The three Def. 6 functions map onto the protocol as follows:
 | encoding `Q` | `2¹²⁷ − 1` | encoding ciphertext modulus (Mersenne prime, `gcd(q_enc, Q)=1`) |
 | encoding `n` | `32` | LWE dimension |
 | encoding `depth` | `1` | one `Eval` level per proof element |
-| encoding `sigma` | `auto` | `Q / (4·(q_enc−1)·n)` = `309485009893402662779486208`; noise scale leaving a factor-4 margin, budget `sigma·(q_enc−1)·n < Q/4` holds by construction |
+| encoding `sigma` | `auto` | `Q / (4·(q_enc−1)²·n)` = `16777216`; noise scale leaving a factor-4 margin. The `(q_enc−1)²` is because each operand's noise is `q·e` and a coefficient `< q` scales the whole ciphertext — budget `sigma·(q_enc−1)²·n < Q/4` holds by construction |
 | inputs | `sys=120`, `dia=90` | blood-pressure words; `3·MAP = 300` (divisible by 3) |
 | toy CRS units | `s=7`, `rv=13`, `rw=17`, `β=3` | secret point, blinding units, span factor (demo values) |
 
@@ -137,7 +158,78 @@ evaluated homomorphically — no SNARK layer involved:
 | Noise check | centered inner value vs. depth-1 bound | `≈ −2.5·10⁴`, bound `2²⁰` ≪ `q/2 = 2³¹` ✓ |
 | Validity | `is_valid_ciphertext` on all ciphertexts | all pass ✓ |
 
-## Demo 3 — the two-layer VC protocol (paper Sec. 7)
+## Demo 3 — cardiac output, Stage A: encrypted multiplication with a genuine Rinocchio proof
+
+`demo_cardiac_output` ([rinocchio_faithful.py](rinocchio_faithful.py),
+proof machinery in [encoding_ring_mult.py](encoding_ring_mult.py)) is
+the project's core deliverable: an **untrusted server** computes the
+encrypted cardiac output **CO = SV · HR** and returns a genuine
+Rinocchio proof of the ciphertext multiplication, which the client
+verifies **before** decrypting. Cardiac output is the motivating
+non-linear quantity: the Regev encoding layer is linear-only and can
+never compute it directly — the paper's route (Sec. 7.3 + Appendix D)
+is a QRP over the **ciphertext-component ring** `R_q`, whose own
+multiplication gates do the arithmetic while the encoding stays
+linear-only. That route is what Stage A implements.
+
+```text
+client:   keygen (sk, pk); BGV-encrypt SV, HR with pk; RingMultSetup
+          produces the CRS (blind Regev columns at a secret unit point)
+server:   keyless: d = C · C' = (d0, d1, d2)  (raw negacyclic tensor
+          product) + 10-element Fig.-2-style proof built with Eval only
+client:   RingMultVerifier.verify against the ORIGINAL ciphertexts and
+          the returned (d0, d1, d2); only then decrypt:
+              m = center_q(d0 + d1·s + d2·s²) mod t
+```
+
+The public statement binds the actual input ciphertexts and the
+claimed output; an intermediate witness wire `w` (prover-only) splits
+the cross term, giving four multiplication gates over `R_q`:
+
+| Gate | Constraint |
+|---|---|
+| 1 | `c0 · c0' = d0` |
+| 2 | `c0 · c1' = w` |
+| 3 | `c1 · c0' = d1 − w` |
+| 4 | `c1 · c1' = d2` |
+
+Verification establishes the quadratic relation `V·W − Y = H·T` (QRP
+divisibility, checked by the prover's gate-residual construction and
+the verifier's plaintext-level checks), the wire binding of `w`, and
+the `alpha`-consistency of every blinded column. The server never
+holds the BGV `sk`, the encoding `sk`, or the secret evaluation point.
+
+| Step | Operation | Demo values |
+|---|---|---|
+| Setup | BGV `KeyGen`; `RingMultSetup` (CRS + `alpha`, `beta`) | `q = 72057594037928897`, `Q = 2¹⁹⁰+51`, `n = 32`, `depth = 2`, `sigma = 1` |
+| `Enc` | encrypt inputs with `pk` only | `SV = 70`, `HR = 72` (`t = 2¹⁶`) |
+| Server | raw tensor product `C · C'` + proof (10 elements `{L, L̂, R, R̂, O, Ô, D, D̂, F, F̂}`) | no secret key anywhere at the server |
+| Verify | Rinocchio verification against original inputs + returned product | accept ✓; 15 tamper variants rejected (`test_ring_mult.py`, `smoke_ring_mult.py`) |
+| `Dec` | client decrypts the VERIFIED product, center-after-sum | `CO = 5040` (= `70·72`) ✓, noise `≈ 5.5·10¹³` ≪ `q/2 = 3.6·10¹⁶` ✓ |
+
+**Why `q ≈ 2⁵⁶` and `Q ≈ 2¹⁹⁰`** (the two noise windows):
+
+* **BGV window**: the raw-tensor decryption sums three products, each
+  coefficient of which has true magnitude `~t²·2²⁰ < 2⁴⁷`; centering
+  must land inside `q/2`, so `q` needs `> 2⁴⁸` with margin — a 28-bit
+  `q` makes the BGV layer inexact (2⁵⁶ gives ~200× margin).
+* **Encoding window**: the setup's blinding scalar must satisfy
+  `alpha·K·q²·8 < Q` with `K = 128` covering the prover's deepest
+  blinded combination, because a Z_Q scalar times an operand carrying
+  `q·e` noise consumes `Q`-scale window. At `q ≈ 2⁵⁶` this forces
+  `Q ≈ 2¹⁹⁰` — merely increasing `Q` at a small `q` does not fix the
+  QRP ring compatibility; the 56-bit prime `q ≡ 1 mod 64` (with
+  `find_qb`) provides the exceptional set and invertible interpolation
+  denominators.
+
+**Proof boundary**: the proof covers the **raw tensor product** only.
+A proof of the raw product does not automatically prove an
+independently relinearized ciphertext; Stage B (proving the
+relinearization switch itself) remains open. The client here decrypts
+the verified three-component ciphertext directly — no relinearization
+needed.
+
+## Demo 4 — the two-layer VC protocol (paper Sec. 7)
 
 Verified computation over encrypted data for
 **3·MAP = Sys + 2·Dia** (MAP = mean arterial pressure), following the
@@ -159,10 +251,10 @@ so an input word is a valid element of the ring the encoding encodes
 over. Because the Regev encoding is keyed, the encoding `sk` is shared
 between client (encodes inputs) and verifier (CRS + `Dsk`); the BGV `sk`
 is the client's alone. Consistency between the BGV-encrypted and
-Regev-encoded words is trusted, not proven (out of scope). Multiplication
-gates are out of scope (linear-only conjecture; the Torus instantiation
-would be the faithful route) — the demo circuit is linear, so the
-quotient `h = 0` and the root check exercises `D = Enc(0)`.
+Regev-encoded words is trusted, not proven (out of scope). This demo's
+circuit is linear (see the honesty notes at the bottom for the
+multiplication-gate route) — so the quotient `h = 0` and the root check
+exercises `D = Enc(0)`.
 
 Division by 3: 3 is a unit mod 256 (`3·171 = 513 ≡ 1`), so the client's
 `×3⁻¹` step is one more linear coefficient — no multiplication machinery
@@ -170,11 +262,11 @@ needed. When `Sys + 2·Dia` is divisible by 3 this recovers the **exact
 integer quotient**; otherwise the exact solution of the congruence
 `3x ≡ Sys + 2·Dia (mod 256)`.
 
-### Full parameters and pipeline (demo 3 defaults)
+### Full parameters and pipeline (demo 4 defaults)
 
 | Step | Paper (Ganesh et al.) | Our implementation (high level) | Example values |
 |---|---|---|---|
-| 0. Setup | HE scheme + encoding layer; pick the encoding ring to match the HE ciphertext space (Sec. 7.3) | Two separate schemes; encoding plaintext ring **equals** BGV ciphertext ring | BGV: `t=256`, `q=2³²`, `n=32` · Encoding: `q=2³²`, `Q=2¹²⁷−1`, `n=32`, `depth=1`, `sigma=309485009893402662779486208` (auto, = `Q/(4·(q−1)·n)`), budget `sigma·(q−1)·n < Q/4` holds by construction |
+| 0. Setup | HE scheme + encoding layer; pick the encoding ring to match the HE ciphertext space (Sec. 7.3) | Two separate schemes; encoding plaintext ring **equals** BGV ciphertext ring | BGV: `t=256`, `q=2³²`, `n=32` · Encoding: `q=2³²`, `Q=2¹²⁷−1`, `n=32`, `depth=1`, `sigma=16777216` (auto, = `Q/(4·(q−1)²·n)`), budget `sigma·(q−1)²·n < Q/4` holds by construction |
 | 1. HE KeyGen | `KeyGen -> (pk, sk)` | Asymmetric BGV: `s <- {0,1}ⁿ`, `a <- U Z_q`, `e` binomial; client keeps `sk`, publishes `pk=(pk0,pk1)` | `sk ∈ {0,1}³²`; `pk0, pk1` are 32-vectors over `Z_{2³²}` |
 | 2. Client inputs | Client picks plaintexts | `sys=120`, `dia=90`; client BGV-encrypts (pk only) **and** Regev-encodes (shared encoding `sk` with verifier) | `E(120)`, `E(90)` over `Z_{2³²}`; `ct_sys`, `ct_dia` over `Z_{2³²}` |
 | 3. Verifier CRS | Verifier setup, secret point `s`, blinded columns | CRS = `E(rv)`, `E(rw)`, `E(ry=rv·rw)`, α-hats, span column `E(β(rv+rw+ry))`, `E(s)`, `E(s²)` | toy units `s=7`, `rv=13`, `rw=17`, `β=3` |
@@ -197,9 +289,37 @@ coincides with the true integer quotient `MAP = 100`.
   image verification "using `Dsk`"; under this encoding `Dsk` is
   exact, and the prover side (the point of the exercise) is genuinely
   CRS + `Eval` only.
-* Linear circuits only (no multiplication gates): `Enc·Enc` is ruled out
-  by the linear-only property; Sec. 7's Torus encoding would be the
-  faithful route to multiplication.
+* The linear-only encoding scaling of Demos 1/4 (plaintext modulus =
+  the small message modulus `q`) supports linear gates only.
+  Multiplication is covered the way Sec. 7.3 + Appendix D prescribe:
+  **Demo 3 / Stage A** runs the QRP over the **ciphertext-component
+  ring** `R_q` (encoding plaintext modulus = `q_bgv`, `Q ≈ 2¹⁹⁰`),
+  with the QRP's own multiplication gates on the ciphertext-ring
+  elements. The **relinearization switch itself stays outside the
+  proved circuit** (the paper likewise excludes key-switching /
+  secret-key encryptions from the CRS — Appendix D/E discussion): the
+  Stage-A proof covers the raw tensor product, and a proof of the raw
+  product must not be claimed to prove an independently relinearized
+  ciphertext. Stage B (proving the relinearization digit decomposition
+  and its relation to the folded ciphertext) is the open boundary.
 * The 7-wire demo keeps the secret CRS point `s` verifier-only (the
   paper's setup draws it secretly; a public-`s` variant would weaken
   the blinding).
+
+## Paper sections and equations → repository functions
+
+| Paper (Ganesh, Nitulescu, Soria-Vazquez 2021) | What it defines | Where it lives |
+|---|---|---|
+| Sec. 3, Def. 1–2 | QRP / polynomial commitment machinery | [encoding_ring_mult.py](encoding_ring_mult.py): `RingMultQRP` (interpolation points, target polynomial `T`, gate set) |
+| Sec. 5, Fig. 2 | The 9-element SNARK verification equations | [rinocchio_faithful.py](rinocchio_faithful.py): prover/verifier for the 7-wire demo; [encoding_ring_mult.py](encoding_ring_mult.py): `RingMultProver.build_proof` / `RingMultVerifier.verify` (10-element variant with the wire column) |
+| Sec. 7.2 | Regev-style encoding, `Gen`/`Esk`/`Dsk`/`Eval`, linear-only | [encoding_regev.py](encoding_regev.py): `RegevParams`, `RegevEncoding` (`gen`, `encode`, `decode`, `eval_linear`, image/root oracles) |
+| Sec. 7.2 noise budget | encoding correctness window | [encoding_regev.py](encoding_regev.py): `RegevParams` bound `depth·((q−1)+(q−1)·lin_coeffs)·n·q·sigma < Q/4` |
+| Sec. 7.3 | Two-layer architecture; ring match `q_enc = q_bgv`; multiplication via the ciphertext-component ring | Demo 4 (word-level match) and Demo 3 / [encoding_ring_mult.py](encoding_ring_mult.py): `CiphertextRing` with `q` as both BGV ciphertext modulus and QRP ring modulus |
+| Sec. 7.3 + App. D | QRP for ciphertext multiplication (tensor-product gates) | [encoding_ring_mult.py](encoding_ring_mult.py): `RingMultSetup` (CRS, `alpha`/`beta`), `RingMultProver.tensor_product` + gate construction, `RingMultVerifier` (core identity, wire binding, alpha consistency) |
+| App. D/E | Relinearization / key switching excluded from the CRS | not covered by the proof (Stage A boundary); BGV-layer relinearization exists in [encoding_bgv.py](encoding_bgv.py): `BGVEncryption.multiply` + `evk`, unproved |
+| Negacyclic ring `Z_q[X]/(Xⁿ+1)`, `q ≡ 1 mod 2n`, exceptional sets | ring prerequisites for the QRP | [encoding_ring_mult.py](encoding_ring_mult.py): `CiphertextRing`, `find_qb`, `is_prime` |
+
+Test status: `test_bgv.py` (30 tests) + `test_ring_mult.py` (26 tests)
+all pass; `smoke_ring_mult.py` verifies the honest roundtrip, 15 tamper
+rejections, bad-witness rejection and random pairs. Deviations from the
+paper are listed in the honesty notes above.

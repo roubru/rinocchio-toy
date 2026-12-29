@@ -17,10 +17,13 @@ ambiguity.  Correctness under linear homomorphisms holds as long as the
 accumulated noise stays below Q/2; the single final reduction mod q then
 recovers sum c_i m_i exactly.
 
-Noise budget: each homomorphic scalar multiplication by c in Z_q multiplies
-the accumulated noise by at most q-1, so a linear circuit of depth d
-accumulates at most (q-1)^d * n * sigma noise (factor n from summing
-coordinate noise).  The constructor asserts (q-1)^depth * n * sigma < Q/4.
+Noise budget: a plaintext coefficient c multiplies the whole ciphertext,
+including the noise, so a linear circuit of depth d accumulates at most
+bound * q * sigma accumulated noise, where
+    bound = depth * ((q-1) + (q-1)*lin_coeffs) * n
+and the q factor is essential because each encode contributes q*e, and
+an operand with noise E combined by coefficient c carries c*E.  The
+constructor asserts bound * q * sigma < Q/4.
 
 Homomorphic operations (Def. 6, "linearly homomorphic"):
     sum_i c_i * Enc(m_i) = Enc(sum_i c_i * m_i),  c_i in Z_q
@@ -43,25 +46,45 @@ def _q_half(q):
 
 
 class RegevParams:
-    """Gamma = (q, Q, n, alpha) with the paper's requirement gcd(q, Q) = 1."""
+    """Gamma = (q, Q, n, alpha) with the paper's requirement gcd(q, Q) = 1.
+
+    `lin_coeffs`: the coefficient bound on the LINEAR-HOMOMORPHISM
+    coefficients.  Coefficients drawn from Z_q contribute (q-1) per
+    term; coefficients of the QRP's plaintext ring (e.g. the BGV
+    ciphertext-ring elements in encoding_ring_mult.py) contribute up to
+    (q-1)*lin_coeffs per term, because they multiply a whole vector of
+    ciphertext components.  Count them with `lin_coeffs` so the noise
+    budget covers them."""
 
     def __init__(self, q=256, Q=(1 << 61) - 1, n=64, depth=3,
-                 sigma=None, alpha=None):
+                 sigma=None, alpha=None, lin_coeffs=None):
         assert math.gcd(q, Q) == 1, "paper requires gcd(q, Q) = 1"
         self.q = q
         self.Q = Q
         self.n = n
         self.depth = depth
-        # Worst-case accumulated noise over a depth-d linear circuit with
-        # coefficients in Z_q:  (q-1)^d * n * sigma must stay below Q/2 so
-        # that reducing the noisy plaintext mod q is exact.  The default
-        # sigma leaves a factor-4 safety margin.
-        bound = (q - 1) ** depth * n
+        if lin_coeffs is None:
+            lin_coeffs = q - 1  # default: plaintext coefficients in Z_q
+        # Worst-case accumulated noise over a depth-d linear circuit:
+        # depth * n coefficient terms per input, bounded by (q-1) each
+        # for Z_q plaintext coefficients or (q-1)*lin_coeffs each for
+        # QRP-plaintext-ring coefficients (lin_coeffs < q), times an
+        # operand noise of at most q*sigma (the q factor: every encode
+        # adds q*e, and a coefficient scales the ENTIRE ciphertext
+        # including its noise).  The total must stay below Q/2 so that
+        # centering the decoded inner value recovers the true integer
+        # and reducing it mod q is exact.  The default sigma leaves a
+        # factor-4 safety margin.
+        coeff_bound = (q - 1) + (q - 1) * lin_coeffs
+        bound = depth * coeff_bound * n
         if sigma is None:
-            sigma = Q // (4 * bound)
+            sigma = Q // (4 * bound * q)
         self.sigma = sigma
         self.alpha = sigma / Q
-        assert sigma * bound < Q // 4, "increase Q or reduce depth for these params"
+        # The explicit-sigma path (e.g. sigma = 1 for the ring-mult demo)
+        # must satisfy the same window bound: bound * q * sigma < Q/4.
+        assert sigma * bound * q < Q // 4, \
+            "increase Q or reduce depth/coefficients for these params"
 
 
 class RegevEncoding:
@@ -86,29 +109,23 @@ class RegevEncoding:
 
     # -- noise: chi_sigma(Z_q) ---------------------------------------------------
     def _noise(self):
-        # Centered discrete-Gaussian stand-in with std ~ sigma: sum of two
+        # Centered binomial stand-in for chi_sigma(Z_q): sum of two
         # scaled centered binomials.  std(Binomial(b, 1/2) centered) =
         # sqrt(b)/2, so scaling each by 2*sigma/sqrt(b) gives std ~ sigma.
-        # The result is clamped to [0, q): the paper samples e <- Z_q, and
-        # with e in [0, q) the term q*e never wraps the plaintext slot, so
-        # decoding is exact regardless of the noise magnitude.
+        # The sample is a CENTERED integer in (-k*sigma, k*sigma) for a
+        # small constant k (k = 3 below): the paper samples e <- Z_q, but
+        # with sigma approaching q a signed centered sample keeps the
+        # accumulated noise sum_i c_i * q * e_i bounded by the parameter
+        # budget (a uniform e in [0, q) would contribute q*e ~ q^2 per
+        # term -- catastrophically larger -- and a positive e folded mod
+        # q destroys the noise bound entirely).
         sigma = self.p.sigma
         b = 64
         scale = 2.0 * sigma / (b ** 0.5)
         lo = sum(self._randrange(2) for _ in range(b)) - b // 2
         hi = sum(self._randrange(2) for _ in range(b)) - b // 2
         e = int(round((lo + hi) * scale))
-        q = self.p.q
-        # fold into [0, q) (e is periodic mod q for the purpose of q*e mod Q
-        # only up to multiples of Q -- but q*e mod Q with e in [0,q) spans a
-        # full q^2 window, still far below Q/2 for our parameters).
-        # NOTE: e is a POSITIVE integer in [0, q), so a linear combination
-        # with signed coefficients c_i accumulates noise sum_i c_i * q * e_i
-        # which may be NEGATIVE.  Callers building such combinations must
-        # keep the accumulated inner value signed and reduce mod Q only
-        # once at the very end: reducing per-term wraps each negative noise
-        # contribution separately and can flip the decoded plaintext by one.
-        return e % q
+        return e
 
     # -- Esk(m):  C = (<a>, <a,s> + q*e + m mod Q) ------------------------------
     def encode(self, m):
@@ -156,8 +173,11 @@ class RegevEncoding:
 
     # -- Eval: linear homomorphism (Def. 6) ---------------------------------------
     def eval_linear(self, encs, coeffs):
-        """Enc(sum_i c_i m_i) from E(m_1),...,E(m_l) with c_i in Z_q.
-        Additions and scalar multiplications only -- never Enc * Enc."""
+        """Enc(sum_i c_i m_i) from E(m_1),...,E(m_l) with c_i in Z_Q
+        (plaintext coefficients in Z_q and application-layer scalars in
+        Z_Q are both exact Z_Q multipliers of the ciphertext
+        components).  Additions and scalar multiplications only -- never
+        Enc * Enc."""
         p = self.p
         acc_a = None
         acc_c1 = 0
@@ -210,7 +230,6 @@ class RegevEncoding:
         one plaintext ring element (the paper's Ring-LWE-style extension:
         N = 2 copies for a rank-2 GR(2^8,2) element)."""
         return (self.encode(m0), self.encode(m1))
-
 
 def make_encoding(params: RegevParams):
     enc = RegevEncoding(params)

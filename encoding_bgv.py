@@ -4,16 +4,20 @@ asymmetric, two-component form, per the user's BGV write-up (Bitdefender
 
     Ring:        R_q = Z_q[X]/(X^n + 1), n a power of 2;
                  plaintext space R_t built respectively, chain q > t > m.
-    KeyGen:      sk = s <-$ U {0, 1}^n         (binary secret key)
-                 a <-$ U Z_q,  e <-$ chi (small)
+    KeyGen:      sk = s <-$ U {0, 1}[X]   (binary secret polynomial)
+                 a <-$ U R_q,  e <-$ chi   (small, coefficient-wise)
                  pk = (pk0, pk1),  pk0 = a*s + t*e,  pk1 = -a
-    Enc(m):      u <-$ U {0, 1}^n,  e0, e1 <-$ chi (small)
-                 c0 = pk0*u + t*e0 + m   (mod q)
+    Enc(m):      m(X) <- R_t ANY plaintext ring element (an integer m
+                 is the constant-polynomial encoding, kept for scalar
+                 readability),  u <-$ U {0, 1}[X],  e0, e1 <-$ chi
+                 c0 = pk0*u + t*e0 + m   (mod X^n + 1, mod q)
                  c1 = pk1*u + t*e1       (mod q)
-    Dec(c):      m' = (c0 + c1*s) mod t
+    Dec(c):      m' = (c0 + c1*s) mod t, coefficient-wise centered
     Eval:        add: componentwise (noise grows linearly)
-                 mul: 3 output components -> relinearization + modulus
-                      switching REQUIRED; omitted here (honest note below)
+                 mul: 3 output components -> reduced back to 2 by
+                      RELINEARIZATION (key switching against a public
+                      relinearization key evk); modulus switching is
+                      deliberately NOT implemented (honest note below)
 
 Randomness policy: EVERY fresh secret (s, a, u) is drawn with true,
 unbiased uniform randomness (osurandom -- the operating system's CSPRNG
@@ -24,60 +28,82 @@ loses ~ log2(3) bits per coordinate against LWE attacks), so s and u use
 the full binary set {0, 1}^n instead.  The noise e, e0, e1 stay SMALL
 (centered binomial, |e| <= 64): the write-up's "chi is the gaussian
 distribution" is a real requirement, not shorthand -- with q > t the
-scheme only decrypts when the centered error t*(e0 + e1*s) is small
-relative to q, and uniform full-range noise would need q astronomically
-larger than t*n for no security gain (LWE noise is ALWAYS small; the
-secrecy of pk0 = a*s + t*e comes from the noise being small AND a being
-uniform).  This is the classical Regev encryption layout with scale t
-plus a second encryption-stage randomizer u (the standard freshening
-randomizer of Regev's reduction).
+scheme only decrypts when the centered error is small relative to q, and
+uniform full-range noise would need q astronomically larger than t*n for
+no security gain (LWE noise is ALWAYS small; the secrecy of
+pk0 = a*s + t*e comes from the noise being small AND a being uniform).
 
 Why this is NOT a byte-for-byte Regev encoding (and why that is fine)
 ----------------------------------------------------------------------
 Rinocchio (Ganesh et al. 2021, Sec. 7) uses an ENCODING scheme E over a
 ring "compatible with the ciphertext space" of the HE scheme -- the
-encoding layer is SEPARATE from the HE layer, with its own key:
-Sec. 7.2's Esk(m) = (<a>, <a,s> + q*e + m) over Z_q, extended to R_q by
-"combining N copies".  A BGV ciphertext component (a ~32-bit integer mod
-q) does not fit one Z_q encoding plaintext unless q is raised to match,
-which the paper's gcd(q, Q) = 1 requirement forbids; the honest
-instantiation is therefore to ENCODE the ciphertext's Z_q components:
-the SNARK prover evaluates over Regev encodings of the coefficient
-words, and the designated verifier uses Dsk on those encodings.  See
-rinocchio_faithful.demo_vc_protocol for the full two-layer wiring.
+encoding layer is SEPARATE from the HE layer, with its own key.  The
+honest instantiation is therefore to ENCODE the ciphertext's Z_q
+components: the SNARK prover evaluates over Regev encodings of the
+coefficient words, and the designated verifier uses Dsk on those
+encodings.  See rinocchio_faithful.demo_vc_protocol for the wiring.
 
 Homomorphic operations
 ----------------------
-  add(ct1, ct2)      componentwise, stays a valid encryption under the
-                     same key; the summed error is t*(E0 + E1*s) with
-                     E_i the summed stage errors.  Decryption is exact
-                     (mod t) as long as the plaintext representative
-                     stays below t, i.e. additive depth d needs
-                     d*max(m_i) < t.
+  add(ct1, ct2)      componentwise polynomial addition; stays a valid
+                     encryption under the same key.  Decryption is exact
+                     (mod t) as long as every centered coefficient stays
+                     below q/2.
   scalar_mult(c, k)  c multiplied by a PLAIN integer k mod q (a legal
-                     ciphertext operation: it scales the error too, still
-                     exact mod t).
-  mul(...)           NOT implemented, deliberately: with plaintext
-                     modulus t the product lives in R_t^2 -- a bigger
-                     plaintext ring.  Real BGV recovers the 3-component
-                     tensor back to 2 components via key switching
-                     (relinearization) and controls quadratic noise via
-                     modulus switching along a chain q_0 < ... < q_L
-                     (the paper's Sec. 7.3 even adds a "mod q_i" gate to
-                     the SNARK circuit for this).  Omitted here: the VC
-                     demo's function 3*MAP = Sys + 2*Dia is purely
-                     linear and needs only add + scalar_mult.
+                     ciphertext operation: it scales the error too).
+  multiply(c1, c2)   ciphertext*ciphertext in R_q, depth 1 per call.
+                     The raw product is a 3-component tensor
+                     (d0 = c0*c0', d1 = c0*c1' + c1*c0', d2 = c1*c1',
+                     products negacyclic); RELINEARIZATION folds (d1, d2)
+                     back into a 2-component encryption of the product
+                     by key switching against the public key evk.
+  modulus switching  NOT implemented: it moves ciphertexts between
+                     moduli q_i to keep absolute noise bounded across
+                     chains.  With the multiply-capable moduli below,
+                     a few multiplication levels need no switching.
 
-Noise budget (toy parameters)
------------------------------
-chi is a centered binomial with |e| <= 64 (hard bound), so a fresh
-encryption's centered error is E = e0 + e1*s with |E| <= 128*n and
-|t*E| <= 128*t*n.  Decryption centers c0 + c1*s mod q and reduces mod
-t: exact whenever |t*E| < q/2.  Default (t, q, n) = (256, 2^32, 32):
-128*256*32 = 2^20 << 2^31 = q/2, a factor 2^11 of headroom -- enough
-for hundreds of chained adds, far beyond this repo's additive depth of
-~3 (Sys + 2*Dia).  Real BGV buys multiplicative depth with modulus-
-switching chains (paper Sec. 7.3); omitted here, as above.
+Relinearization (key switching)
+-------------------------------
+The switch key is a list of digit slots.  Slot k encrypts the SQUARE of
+the secret, scaled by the digit weight: its message is s^2 * B^k mod q
+(s^2 is the exact negacyclic square of the binary secret polynomial --
+its coefficients are bounded by n, hence a valid plaintext for n < t),
+and its "encryption" is a fresh LWE sample under the SAME secret s:
+
+    A_k <-$ U R_q,   E_k <-$ chi,   B_k = A_k * s + t*E_k + s^2*B^k.
+
+A_k uniform and E_k small make every slot an LWE encryption of its
+message (no secret information beyond s^2*B^k, which is public once the
+relin key is public).  NOTE: a NOISELESS key would leak s -- differences
+of two noiseless slots are (A_k - A_j)*s -- so the slot noise is kept.
+
+Decomposition: the tensor component d2 (a full-size polynomial) is split
+into base-B digit POLYNOMIALS d2_k (each coefficient in [0, B)), so
+d2 = sum_k B^k * d2_k over the integers.  The switch then adds the
+polynomial products
+
+    c0 += sum_k d2_k * B_k,      c1 -= sum_k d2_k * A_k.
+
+Decrypting the result, the d2_k * A_k part cancels against c1*s exactly
+(the key's A_k*s term), and what survives from the slot messages is
+    sum_k B^k * d2_k * s^2 = d2 * s^2,
+which is exactly the extra s^2 factor the tensor product introduced --
+the fold that turns the 3-component tensor into a 2-component
+encryption of the product.  The only noise add-ons are the slot noises
+d2_k * t*E_k, whose coefficients are bounded by n*B*t*64 -- SMALL next
+to the tensor terms because the digits are base-B, not full-size.
+
+Noise budget (multiply-capable toy parameters)
+----------------------------------------------
+chi is a centered binomial with |e| <= 64 (hard bound).  Decryption
+centers c0 + c1*s mod q coefficient-wise and reduces mod t: exact
+whenever every centered coefficient is below q/2.  The binding budget
+after one multiplication is the key-switch term n*B*t*64 (B = 2^8,
+t = 2^8, n = 32 -> 2^29) plus the fresh-encryption terms; the defaults
+for multiplication (t = 2^8, q = 2^56, n = 32) leave a margin of many
+orders of magnitude, verified empirically by the tests rather than
+trusted from the algebra alone.  The additive-only demo parameters
+(t = 2^8, q = 2^32) keep hundreds of adds of headroom.
 """
 
 import os
@@ -92,23 +118,19 @@ class BGVParams:
     n : polynomial length (n a power of 2; the ring is Z_q[X]/(X^n + 1))
     """
 
-    def __init__(self, t=256, q=1 << 32, n=64):
+    def __init__(self, t=256, q=1 << 32, n=32):
         assert q > t, "modulus chain requires q > t"
         assert t > 0 and n > 0
         assert n & (n - 1) == 0, "n must be a power of 2 (X^n + 1)"
         self.t = t
         self.q = q
         self.n = n
-        # the ring is documented as Z_q[X]/(X^n + 1); the VC demo's
-        # ciphertexts are coefficient vectors (a flat view of the ring,
-        # exactly as the encoding's N-copy extension views R_q), so no
-        # polynomial reduction is ever needed on them.
         self.f = "X^%d + 1" % n
 
 
 # Dedicated TRUE-randomness stream: the OS CSPRNG, independent of any
-# demo-seeded Random objects.  All fresh secrets (s, a, e, u, e0, e1)
-# are drawn from this.
+# demo-seeded Random objects.  All fresh secrets (s, a, u, e) are drawn
+# from this.
 _TRNG = random.Random(int.from_bytes(os.urandom(32), "big"))
 
 
@@ -116,89 +138,239 @@ def _uniform_vector(q, n):
     return [_TRNG.randrange(q) for _ in range(n)]
 
 
-# chi: centered binomial with hard bound |e| <= 64 (128 Bernoulli trials,
-# centered).  Small noise is REQUIRED (see the module docstring's noise
-# budget): decryption centers c0 + c1*s mod q, so |t*(e0 + e1*s)| must
-# stay below q/2.
-_NOISE_BOUND = 64
-
-
 def _noise():
-    lo = sum(_TRNG.randrange(2) for _ in range(128)) - 64
-    return lo
+    # chi: centered binomial, |e| <= 64 (128 Bernoulli trials, centered).
+    return sum(_TRNG.randrange(2) for _ in range(128)) - 64
+
+
+def _center(v, q):
+    return v - q if v >= (q + 1) // 2 else v
 
 
 class BGVEncryption:
-    """Asymmetric two-component BGV: KeyGen/Enc/Dec/Eval per the module
-    docstring.  Encryption uses ONLY the public key, so the scheme is
-    one-way to a key-less party (a SNARK prover holding ciphertexts +
-    public key learns nothing about the plaintexts -- semantic security
-    under LWE/RLWE)."""
+    """Asymmetric two-component BGV over R_q = Z_q[X]/(X^n + 1).
+
+    Encryption uses ONLY the public key, so the scheme is one-way to a
+    key-less party (a SNARK prover holding ciphertexts + public key
+    learns nothing about the plaintexts -- semantic security under
+    RLWE)."""
 
     def __init__(self, params: BGVParams):
         self.p = params
         self.sk = None
         self.pk = None
+        self._evk = None
+        self._relin_base_bits = 8
 
-    # -- KeyGen: s <- {0,1}^n,  a <-$ U Z_q,  e <-$ U Z_q,
-    #            pk = (a*s + t*e, -a) --------------------------------
+    # -- negacyclic polynomial multiplication over Z_q --------------------
+    def _pmul(self, f, g):
+        n, q = self.p.n, self.p.q
+        out = [0] * n
+        for i, fi in enumerate(f):
+            if fi == 0:
+                continue
+            for j, gj in enumerate(g):
+                if gj == 0:
+                    continue
+                k = i + j
+                v = fi * gj % q
+                # reduce X^n = -1 with the sign applied to the product
+                out[k if k < n else k - n] += v if k < n else -v
+        return tuple(x % q for x in out)
+
+    # -- KeyGen: s <-$ U {0,1}[X], a <-$ U R_q, e <-$ chi,
+    #            pk = (a*s + t*e, -a) -------------------------------------
     def keygen(self):
         n, t, q = self.p.n, self.p.t, self.p.q
         self.sk = _uniform_vector(2, n)                      # s in {0,1}^n
         a = _uniform_vector(q, n)
         e = [_noise() for _ in range(n)]
-        self.pk = (tuple((a[i] * self.sk[i] + t * e[i]) % q
-                         for i in range(n)),
+        as_ = self._pmul(a, self.sk)
+        self.pk = (tuple((as_[i] + t * e[i]) % q for i in range(n)),
                    tuple((-x) % q for x in a))
         return {"sk": self.sk, "pk": self.pk}
 
+    # -- secret square s^2 (exact negacyclic square, coefficients <= n) ---
+    def _secret_square(self):
+        n = self.p.n
+        s2 = [0] * n
+        for i in range(n):
+            if self.sk[i] == 0:
+                continue
+            for j in range(n):
+                if self.sk[j] == 0:
+                    continue
+                k = i + j
+                s2[k if k < n else k - n] += (self.sk[i] * self.sk[j]
+                                              if k < n
+                                              else -self.sk[i] * self.sk[j])
+        return s2
+
+    # -- relinearization key: digit slots, slot k encrypts s^2 * B^k ------
+    # The key is PUBLIC (published next to pk): a server holding only
+    # (pk, evk) can multiply.  Each slot is a fresh LWE sample under the
+    # SAME secret s with a small noise, so no slot leaks s beyond the
+    # public message s^2 * B^k.  The digit weight B^k is baked into the
+    # slot message so the switch needs no per-digit rescaling.
+    def relin_key(self, base_bits=8):
+        n, q, t = self.p.n, self.p.q, self.p.t
+        assert n < t, "s^2 coefficients (<= n) must be valid plaintexts"
+        B = 1 << base_bits
+        # digits must cover every centered coefficient: |v| < q/2 < B^nd
+        nd = (q - 1).bit_length() // base_bits + 1
+        s2 = self._secret_square()
+        evk = []
+        pw = 1
+        for _ in range(nd):
+            msg = [(x * pw) % q for x in s2]
+            a_k = _uniform_vector(q, n)
+            e_k = [_noise() for _ in range(n)]
+            as_k = self._pmul(a_k, self.sk)
+            evk.append((tuple(a_k),
+                        tuple((as_k[i] + t * e_k[i] + msg[i]) % q
+                              for i in range(n))))
+            pw = (pw * B) % q
+        self._evk = tuple(evk)
+        self._relin_base_bits = base_bits
+        return self._evk
+
+    # -- base-B decomposition of centered coefficients into digit polys ---
+    # Returns digit polynomials d_k with coeffs = sum_k B^k * d_k over the
+    # integers (d_k coefficients in [0, B)), covering every centered
+    # coefficient |v| < q/2 (the +1 slot is slack).
+    def _decompose(self, coeffs):
+        n, q = self.p.n, self.p.q
+        base_bits = self._relin_base_bits
+        B = 1 << base_bits
+        nd = (q - 1).bit_length() // base_bits + 1
+        digs = [[0] * n for _ in range(nd)]
+        for i in range(n):
+            v = _center(coeffs[i], q) % q          # in [0, q)
+            k = 0
+            while v != 0:
+                digs[k][i] = v % B
+                v //= B
+                k += 1
+        return digs
+
+    # -- Eval: ciphertext*ciphertext (one multiplicative level) ------------
+    def multiply(self, ct1, ct2):
+        """Enc(m1*m2) from Enc(m1), Enc(m2): negacyclic tensor product
+        followed by key switching (relinearization) back to two
+        components.  Uses the PUBLIC relinearization key from
+        relin_key(); no secret key is needed, so a server holding only
+        (pk, evk) can multiply."""
+        assert self._evk is not None, "call relin_key() before multiply"
+        q = self.p.q
+        c0_1, c1_1 = ct1
+        c0_2, c1_2 = ct2
+        d0 = self._pmul(c0_1, c0_2)
+        d1 = tuple((x + y) % q for x, y in zip(self._pmul(c0_1, c1_2),
+                                               self._pmul(c1_1, c0_2)))
+        d2 = self._pmul(c1_1, c1_2)
+        return self._relin_switch(d0, d1, d2)
+
+    def _relin_switch(self, d0, d1, d2):
+        """Fold d2 into (d0, d1) with the public switch key.
+
+        Slot k of evk is (A_k, B_k) with B_k = A_k*s + t*E_k + s^2*B^k.
+        The digits d2_k of d2 satisfy d2 = sum_k B^k*d2_k, so adding the
+        polynomial products
+
+            c0 += sum_k d2_k*B_k,    c1 -= sum_k d2_k*A_k
+
+        makes decryption see, on top of the tensor decryption,
+
+            sum_k d2_k*(A_k*s + t*E_k + s^2*B^k) - sum_k d2_k*A_k*s
+          = sum_k d2_k*(t*E_k) + s^2 * sum_k B^k*d2_k
+          = small key-switch noise + d2*s^2,
+
+        and d2*s^2 is exactly the fold that turns the 3-component tensor
+        into a 2-component encryption of the product."""
+        n, q = self.p.n, self.p.q
+        c0 = list(d0)
+        c1 = list(d1)
+        evk = self._evk
+        digs = self._decompose(d2)
+        for k, (a_k, b_k) in enumerate(evk):
+            d_k = [digs[k][i] for i in range(n)]
+            if not any(d_k):
+                continue
+            pb = self._pmul(d_k, b_k)
+            pa = self._pmul(d_k, a_k)
+            for i in range(n):
+                c0[i] = (c0[i] + pb[i]) % q
+                c1[i] = (c1[i] - pa[i]) % q
+        return (tuple(x % q for x in c0), tuple(x % q for x in c1))
+
+    # -- message normalization ---------------------------------------------
+    def _as_message(self, m):
+        """Messages are ARBITRARY ring elements m(X) in R_t =
+        Z_t[X]/(X^n+1), given as an n-vector of coefficients mod t.
+        A plain integer m is accepted as the constant-polynomial encoding
+        (the trivial encoding kept for scalar readability)."""
+        if isinstance(m, int):
+            assert 0 <= m < self.p.t, "plaintext must satisfy m < t (q > t > m)"
+            return (m,) + (0,) * (self.p.n - 1)
+        msg = tuple(m)
+        assert len(msg) == self.p.n, "message polynomial has n coefficients"
+        assert all(isinstance(x, int) and 0 <= x < self.p.t for x in msg), \
+            "message coefficients must be in Z_t"
+        return msg
+
     # -- Enc: Enc_pk(m) = (c0, c1),
-    #        c0 = pk0*u + t*e0 + m,  c1 = pk1*u + t*e1     (mod q)
-    #    m is the message polynomial's constant term (standard RLWE
-    #    packing: a scalar m maps to the constant polynomial m, so only
-    #    c0[0] gets +m; all other coordinates get +0).
+    #        c0 = pk0*u + t*e0 + m,  c1 = pk1*u + t*e1     (mod X^n + 1)
+    #    m(X) is any plaintext ring element (integers map to the constant
+    #    polynomial).
     def encrypt(self, pk, m):
         n, t, q = self.p.n, self.p.t, self.p.q
-        assert 0 <= m < t, "plaintext must satisfy m < t (q > t > m)"
+        msg = self._as_message(m)
         pk0, pk1 = pk
         u = _uniform_vector(2, n)
         e0 = [_noise() for _ in range(n)]
         e1 = [_noise() for _ in range(n)]
-        c0 = tuple((pk0[i] * u[i] + t * e0[i] + (m if i == 0 else 0)) % q
-                   for i in range(n))
-        c1 = tuple((pk1[i] * u[i] + t * e1[i]) % q for i in range(n))
-        return (c0, c1)
+        pk0u = self._pmul(pk0, u)
+        pk1u = self._pmul(pk1, u)
+        c0 = [(pk0u[i] + t * e0[i] + msg[i]) % q for i in range(n)]
+        c1 = [(pk1u[i] + t * e1[i]) % q for i in range(n)]
+        return (tuple(c0), tuple(c1))
 
-    # -- Dec: m' = (c0 + c1*s) mod t (centered representative in Z) --
+    # -- Dec: m' = (c0 + c1*s) mod t, coefficient-wise (centered) ---------
     def decrypt(self, ct):
-        c0, c1 = ct
-        n, t, q = self.p.n, self.p.t, self.p.q
-        inner = sum(c0[i] + c1[i] * self.sk[i] for i in range(n)) % q
-        if inner >= (q + 1) // 2:
-            inner -= q
-        return inner % t
+        """Full plaintext polynomial (all n coefficients mod t).  The
+        constant term of the result is the scalar a scalar message was
+        encrypted as."""
+        return self.decrypt_all(ct)
 
-    # -- Eval: componentwise add (noise grows linearly) --------------
+    def decrypt_all(self, ct):
+        """All coefficients of the centered decryption, as residues mod t.
+        Diagnostics/tests: verify the non-message coefficients stay 0."""
+        c0, c1 = ct
+        q, t = self.p.q, self.p.t
+        c1s = self._pmul(c1, self.sk)
+        return tuple(_center((c0[i] + c1s[i]) % q, q) % t
+                     for i in range(self.p.n))
+
+    # -- Eval: componentwise add (noise grows linearly) --------------------
     def add(self, ct1, ct2):
         q = self.p.q
         (a0, b0), (a1, b1) = ct1, ct2
         return (tuple((x + y) % q for x, y in zip(a0, a1)),
                 tuple((x + y) % q for x, y in zip(b0, b1)))
 
-    # -- Eval: multiplication by a PLAIN integer mod q ----------------
+    # -- Eval: multiplication by a PLAIN integer mod q ---------------------
     def scalar_mult(self, ct, k):
         q = self.p.q
         (a, b) = ct
         k %= q
         return (tuple(k * x % q for x in a), tuple(k * x % q for x in b))
 
-    # -- Syntactic shape check ----------------------------------------
+    # -- Syntactic shape check ---------------------------------------------
     def is_valid_ciphertext(self, ct):
-        """Structural image check: c0, c1 are length-n vectors over Z_q.
-        (Semantic validity -- that ct encrypts SOME message -- is not
-        checkable without sk; as Regev decryption is total, every pair
-        passes and 'image verification' in the Rinocchio sense happens
-        on the ENCODING layer, not here.)"""
+        """Structural image check: c0, c1 are length-n polynomials over
+        Z_q.  (Semantic validity -- that ct encrypts SOME message -- is
+        not checkable without sk; 'image verification' in the Rinocchio
+        sense happens on the ENCODING layer, not here.)"""
         try:
             c0, c1 = ct
             if len(c0) != self.p.n or len(c1) != self.p.n:
@@ -209,15 +381,13 @@ class BGVEncryption:
         return (all(isinstance(x, int) and 0 <= x < q for x in c0)
                 and all(isinstance(x, int) and 0 <= x < q for x in c1))
 
-    # -- Diagnostics --------------------------------------------------
+    # -- Diagnostics -------------------------------------------------------
     def centered_inner(self, ct):
-        """Centered value of c0 + c1*s mod q: the pre-mod-t decryption
-        integer t*E + m (E the summed centered error).  Diagnostic only:
-        exposing E leaks nothing without sk but shows the noise growth
-        of chained adds."""
+        """Centered decryption coefficients (c0 + c1*s mod q, centered):
+        t*E + m per coordinate (E the summed centered error).  Diagnostic
+        only: exposes nothing without sk but shows noise growth."""
         c0, c1 = ct
-        n, q = self.p.n, self.p.q
-        inner = sum(c0[i] + c1[i] * self.sk[i] for i in range(n)) % q
-        if inner >= (q + 1) // 2:
-            inner -= q
-        return inner
+        q = self.p.q
+        c1s = self._pmul(c1, self.sk)
+        return tuple(_center((c0[i] + c1s[i]) % q, q)
+                     for i in range(self.p.n))

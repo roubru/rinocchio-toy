@@ -11,8 +11,11 @@ the ring the encoding encodes over.  The standalone 7-wire demo uses the
 GR(2^8,2) packaging of rinocchio.py as its plain circuit ring (encoding
 plaintexts are the Z_256 coefficients) with the default Regev parameters
 (q = 256, Q = 2^61 - 1, n = 64); the VC demo runs the two-layer pipeline
-over Z_{2^32} words with Q = 2^127 - 1.  NO zero-knowledge randomization
-(honest-prover scheme only), strict prover/verifier key separation.
+over Z_{2^32} words with Q = 2^127 - 1.  The cardiac-output demo (Stage
+A) adds the multiplication layer: encoding_ring_mult.py runs the QRP
+over the BGV ciphertext-component ring R_q with a 56-bit q and Q ~
+2^190.  NO zero-knowledge randomization (honest-prover scheme only),
+strict prover/verifier key separation.
 
 ============================================================================
 KEY SEPARATION (the point of the exercise)
@@ -607,7 +610,9 @@ def demo_bgv_inputs(u):
     print("  encryption uses pk only (asymmetric; prover-blind)")
 
     # --- Decrypt (roundtrip) ---------------------------------------------
-    dec = [bgv.decrypt(ct) for ct in cts]
+    # decrypt returns the full plaintext polynomial; the scalar messages
+    # were encrypted at coefficient 0, so compare the constant terms.
+    dec = [bgv.decrypt(ct)[0] for ct in cts]
     assert dec == m_words, f"roundtrip failed: {dec} vs {m_words}"
     print(f"  decrypt roundtrip: {dec} == {m_words}")
 
@@ -617,13 +622,13 @@ def demo_bgv_inputs(u):
     tripled = bgv.scalar_mult(cts[0], 3)       # 3*m[0]
     sum_result = bgv.add(doubled, cts[1])      # 2*m[0] + m[1]
     expected = (2 * m_words[0] + m_words[1]) % 256
-    got = bgv.decrypt(sum_result)
+    got = bgv.decrypt(sum_result)[0]
     assert got == expected, f"homomorphic add failed: {got} vs {expected}"
     print(f"  homomorphic add: 2*{m_words[0]} + {m_words[1]} = {got} "
           f"(expected {expected} mod 256)")
 
     # scalar_mult: 3*m[0]
-    got3 = bgv.decrypt(tripled)
+    got3 = bgv.decrypt(tripled)[0]
     expected3 = (3 * m_words[0]) % 256
     assert got3 == expected3
     print(f"  scalar_mult: 3*{m_words[0]} = {got3} (expected {expected3})")
@@ -633,15 +638,131 @@ def demo_bgv_inputs(u):
     # q/2 (the decryption window).
     ci = bgv.centered_inner(sum_result)
     bound = 128 * bgv_p.t * bgv_p.n  # hard noise bound for depth-1
-    print(f"  noise: centered inner = {ci}, |noise| <= {bound} "
-          f"(q/2 = {bgv_p.q // 2})")
-    assert abs(ci - expected) <= bound
+    worst = max(abs(v) for v in ci)
+    print(f"  noise: centered inner = {ci[0]}, max|coef| = {worst}, "
+          f"bound = {bound} (q/2 = {bgv_p.q // 2})")
+    assert abs(ci[0] - expected) <= bound
 
     # --- Syntactic validity check ----------------------------------------
     assert all(bgv.is_valid_ciphertext(ct) for ct in cts)
     assert bgv.is_valid_ciphertext(sum_result)
     print("  all ciphertexts pass syntactic validity check")
     print("BGV inputs demo complete (HE layer exercised in isolation)")
+
+
+# ---------------------------------------------------------------------------
+# Cardiac output demo: a genuinely NON-LINEAR computation over encrypted
+# values.  CO = SV * HR (stroke volume x heart rate) is the classic
+# multiplicative quantity in physiology, and multiplication is the one
+# operation the Regev ENCODING layer (at this repo's scaling) cannot
+# provide.  The full HE layer does provide it, via relinearization:
+#
+#   client:    keygen (sk, pk), publish (pk, evk) -- evk = relinearization
+#              key, the public "switching key" that lets anyone fold the
+#              3-component tensor product back to 2 components
+#   server:    holds Enc(SV), Enc(HR); computes Enc(SV * HR) with
+#              multiply() -- keyless, it learns nothing about SV or HR
+#   client:    decrypt the product
+#
+# UPDATE: the paper's route (Sec. 7.3 + Appendix D) is now IMPLEMENTED
+# as Stage A in demo_cardiac_output below -- a QRP over the
+# ciphertext-component ring R_q (encoding plaintext modulus = q_bgv),
+# whose own multiplication gates do the arithmetic while the encoding
+# stays linear-only.  The relin switch itself stays outside the proved
+# circuit; proving the relinearized product is Stage B, still open.
+
+
+def demo_cardiac_output(sv=70, hr=72):
+    """CO = SV * HR with a GENUINE Rinocchio proof of the encrypted
+    multiplication (Stage A of the project plan): the untrusted server
+    computes the raw BGV tensor product and proves it with the
+    ring-multiplication QRP (encoding_ring_mult.py); the client verifies
+    the proof BEFORE decrypting the verified three-component ciphertext.
+
+    Two-layer parameters (encoding_ring_mult.py has the full rationale):
+      BGV / QRP ring: t = 2^16 (plaintext), q = QB = 72057594037928897
+        (prime, 1 mod 64, ~2^56), n = 32.  QB doubles as the QRP ring
+        modulus: 56 bits is the smallest find_qb output whose raw-tensor
+        decryption d0 + d1*s + d2*s^2 keeps every centered coefficient
+        (~t^2 * 2^20 < 2^47 worst case) inside the q/2 window -- a
+        28-bit QB makes the BGV layer inexact even though the SNARK
+        layer alone would only need an exceptional set.
+      Regev encoding: Q = 2^190 + 51.  The setup draws the blinding
+        scalar alpha < Q / (8 * K * q^2) with K = 128 covering the
+        prover's deepest blinded combination; this is the binding
+        constraint that forces Q ~ 2^190 at q ~ 2^56 (a 2^89 window
+        cannot hold alpha*K*q^2 for any alpha >= 1).
+
+    The server holds NO secret of either layer: no BGV sk, no encoding
+    sk, no secret evaluation point -- only the public ciphertexts and
+    the CRS.  Stage B (proving the relinearized product) remains open;
+    this demo verifies the raw tensor product, and the client decrypts
+    the verified three-component ciphertext directly."""
+    from encoding_regev import RegevParams
+    from encoding_ring_mult import (CiphertextRing, RingMultSetup,
+                                    RingMultProver, RingMultVerifier)
+
+    t = 1 << 16
+    qb = 72057594037928897            # prime, 1 (mod 64)
+    Q = (1 << 190) + 51
+    n = 32
+    bgv_p = BGVParams(t=t, q=qb, n=n)
+    bgv = BGVEncryption(bgv_p)
+    pk = bgv.keygen()["pk"]
+    print("Cardiac output demo (Stage A: verified encrypted "
+          "multiplication)")
+    print(f"  BGV/QRP ring: t = {t}, q = {qb}, n = {n}; "
+          f"encoding modulus Q = 2^190 + 51")
+    print(f"  client keygen; SV = {sv}, HR = {hr} (client-side values)")
+
+    # Client encrypts both inputs; only the ciphertexts are public.
+    c_sv = bgv.encrypt(pk, sv)
+    c_hr = bgv.encrypt(pk, hr)
+
+    # Trusted setup (verifier side): CRS for the ring-multiplication
+    # QRP over R_q = Z_q[Y]/(Y^n + 1).
+    rng = pyrandom.Random(20261228)
+    ring = CiphertextRing(qb, n, rng=rng)
+    params = RegevParams(q=qb, Q=Q, n=n, depth=2, sigma=1, lin_coeffs=qb)
+    setup = RingMultSetup(ring, params, rng)
+    prover = RingMultProver(setup)
+    verifier = RingMultVerifier(setup)
+    print(f"  CRS: {len(setup.cols)} blinded columns over "
+          f"{setup.qrp.N_GATES} gate points; alpha = {setup.alpha}")
+
+    # Server: keyless raw tensor product + genuine Rinocchio proof.
+    proof, d0, d1, d2 = prover.build_proof(c_sv, c_hr)
+    print(f"  server computes the raw tensor product "
+          f"(d0, d1, d2) and a {len(proof)}-element Rinocchio proof "
+          f"(no secret key)")
+
+    # Client: verify FIRST, decrypt only the verified product.
+    ok = verifier.verify(c_sv, c_hr, d0, d1, d2, proof)
+    assert ok, "Rinocchio verification failed"
+    print("  client verifies the Rinocchio proof: OK")
+
+    sk = bgv.sk
+    s2 = bgv._pmul(sk, sk)
+    # Sum the three component products modulo q, then center: the true
+    # centered value of d0 + d1*s + d2*s^2 has coefficients far inside
+    # the q/2 window (centering each product separately would add three
+    # ~q/2 wraps instead).
+    acc = [(x + y + z) % qb for x, y, z in zip(
+        d0, bgv._pmul(d1, sk), bgv._pmul(d2, s2))]
+    centered = [x - qb if x >= (qb + 1) // 2 else x for x in acc]
+    co = centered[0] % t
+    expected = (sv * hr) % t
+    assert co == expected, f"CO mismatch: {co} vs {expected}"
+    assert all(x % t == 0 for x in centered[1:]), \
+        "non-constant coefficients must be pure noise"
+    worst = max(abs(v) for v in centered)
+    print(f"  client decrypts the VERIFIED product: "
+          f"CO = {sv} * {hr} = {co} (expected {expected} mod {t})")
+    print(f"  noise: max|coef| = {worst} << q/2 = {qb // 2}")
+    print("Cardiac output demo complete "
+          "(genuine Rinocchio proof of encrypted multiplication; "
+          "relinearization proof remains Stage B)")
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -691,13 +812,13 @@ def demo_bgv_inputs(u):
 #    plaintexts.  Under this encoding Dsk reveals plaintexts EXACTLY
 #    (noise-free decode), so the checks are exact, not up-to-noise.
 #
-#  * Multiplication gates (what the paper's quadratic root detection is
-#    for) would need Enc*Enc, which the linear-only conjecture rules
-#    out; the demo circuit is purely linear (3*MAP = Sys + 2*Dia), so
+#  * THIS demo's circuit is purely linear (3*MAP = Sys + 2*Dia), so
 #    the quotient h is 0 and D encodes h(s) = 0 -- the root check is
-#    exercised, the quadratic core check degenerates.  A Torus /
-#    ciphertext-component instantiation would be the faithful route to
-#    multiplication gates; out of scope here.
+#    exercised, the quadratic core check degenerates.  Multiplication
+#    gates ARE covered elsewhere in the repo: demo_cardiac_output /
+#    encoding_ring_mult.py instantiate the QRP over the ciphertext-
+#    component ring R_q, whose own multiplication gates do the
+#    arithmetic while the encoding stays linear-only (Stage A).
 
 
 def demo_vc_protocol(sys_val=120, dia_val=90):
@@ -835,7 +956,7 @@ def demo_vc_protocol(sys_val=120, dia_val=90):
     assert o_verifier == (sys_val + 2 * dia_val) % q_enc
 
     # --- client: BGV-decrypt, then multiply by 1/3 to get MAP -------------
-    got = bgv.decrypt(ct_result)
+    got = bgv.decrypt(ct_result)[0]
     expected_t = (sys_val + 2 * dia_val) % t_bgv
     assert got == expected_t, (got, expected_t)
     print(f"client: BGV-decrypted 3*MAP = {got} "
@@ -924,6 +1045,9 @@ def run_demo():
     demo_bgv_inputs(u)
 
     print()
+    co_ok = demo_cardiac_output()
+
+    print()
     vc_ok = demo_vc_protocol()
 
     print()
@@ -932,8 +1056,9 @@ def run_demo():
     print(f"tamper rejected:           {tamper_rejected}")
     print(f"forgery (random) accepted: {acc_i}/{N}")
     print(f"forgery (structured) acc.: {acc_ii}/{N}")
+    print(f"cardiac output (CO=SV*HR):  {co_ok}")
     return (honest_ok and tamper_rejected and acc_i == 0 and acc_ii == 0
-            and vc_ok)
+            and co_ok and vc_ok)
 
 
 if __name__ == "__main__":
