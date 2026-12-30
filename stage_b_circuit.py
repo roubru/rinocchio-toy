@@ -11,7 +11,8 @@ ONE circuit folds, in wire order (wire 0 stays the fixed one):
                                      (auxiliary PUBLIC data, see below)
            31..38 D_k                native views   D_k = coeff(z_k)
            39..46 P_k                CRT views      CRT(P_k) = z_k
-  witness: 47..50 w, d0, d1, d2      tensor intermediates
+  witness: 47..50 w, d0, d1, d2      tensor intermediates (d1 is an
+                                     INTERMEDIATE wire here)
            51..107 b_i               bit wires
            108..164 p_i              comparator product wires
            165..172 pb_k, 173..180 pa_k  the digit x key products
@@ -29,21 +30,38 @@ Constraint groups (measured 146 gates, matching the spec table):
                            equalities  u0 - d0 - sum pb = 0,
                            u1 - d1 + sum pa = 0.
 
-Row-count note: the measured count is 4+57+8+1+57+1+16+2 = 146, the
-spec's straightforward total, with every group at its straightforward
-count -- including the tensor fold d1 = c0*c1' + c1*c0' - w as its
-own linear equality row (g1/g2 use plain products and a separate row
-spends the fold).  The Stage-A trick of riding the fold on g2's output
-form would save one row; it is left as a future optimization rather
-than applied here, so the measurement is directly comparable to the
-spec table.  No count is hardcoded: `measure_stage_b_rows()` reports
-the measured breakdown.
+Single canonical source (Session 7.5 correction)
+------------------------------------------------
+`build_stage_b_circuit` is the ONE implementation of the composed
+circuit: every group is compiled through the generic ring compiler
+(`circuit_qrp.Circuit`), whose linear equalities compile through the
+fixed ONE wire as (form + ONE)*ONE = ONE and whose zero-output rows
+(the bit conditions) keep ZERO on the output side, so every row --
+including the linear equalities -- is an enforced multiplication
+gate.
+`stage_b_scalar_constraints` no longer re-implements the rows; it
+DETERMINISTICALLY COMPILES the canonical circuit into the
+scalar-coefficient `nine_wire_circuit` representation via
+`ring_to_scalar_gates` (a coefficientwise scalar conversion of the
+ring-product forms), and `to_nine_wire_circuit` adapts those gates for
+`NineWireSetup`.  The two representations are cross-checked
+constraint-for-constraint (gate count and order, wire ids and roles,
+the fixed ONE wire, left/right/output forms, every coefficient mod q
+and the semantic equality of the linear rows) by the lightweight
+equivalence tests in `test_stage_b.py` -- no proof generation needed.
 
-H degrees of powers: with g = 146 gates the per-coordinate deg V,
-deg W <= g-1, so deg P <= 2g-2, deg T = g and the honest quotient H
-has degree <= g-1 = 145.  The nine-wire Setup sizes its Power columns
-from circuit.power_degree() = n_gates + max_quotient_degree() + 1, so
-the power table is computed from the circuit, never hardcoded.
+Row-count note: the measured count is 4+57+8+1+57+1+16+2 = 146, the
+spec's straightforward total, with the tensor fold d1 = c0*c1' +
+c1*c0' - w riding on g2's output form (Stage A's selector-table
+trick) so that Block 1 stays at four product gates.  No count is
+hardcoded: `measure_stage_b_rows()` reports the measured breakdown and
+`build_stage_b_circuit` asserts it.
+
+H degrees of powers: with g gates the per-coordinate selector
+polynomials are Lagrange interpolations of gate-point coefficients, so
+deg V, deg W <= g-1 and deg P <= 2g-2; deg T = g leaves the honest
+quotient H degree <= g-2.  The nine-wire Setup sizes its Power columns
+from circuit.power_degree() = g + (g-2) + 1 = 2g-1, never hardcoded.
 
 Auxiliary public data (explicit tradeoff, spec Sec. 8): the eight
 transmitted digit vectors z_k are PUBLIC INPUTS to verification.  Both
@@ -52,9 +70,9 @@ builder (digit_bridge_circuit.digit_views) -- the verifier never
 accepts two independent views and performs no digit division and no
 switch replay.  This exposes information equivalent to the raw d2
 component; the setting is non-ZK and d2 is a deterministic function of
-the public encrypted inputs.  The interface therefore includes
-auxiliary data: the server does NOT send only a pair plus nine
-encodings.  This bridge is a toy-specific design choice.
+the public inputs.  The interface therefore includes auxiliary data:
+the server does NOT send only a pair plus nine encodings.  This bridge
+is a toy-specific design choice.
 """
 
 from circuit_qrp import Circuit
@@ -117,6 +135,15 @@ def stage_b_wires_map(circuit):
         base = name.split("[")[0]
         names.setdefault(base, []).append(k)
     return names
+
+
+def _stage_b_row_groups():
+    """Expected per-group row counts for the composed circuit: the
+    spec's straightforward total of 146 rows (4+57+8+1+57+1+16+2),
+    with the tensor fold riding on g2's output form."""
+    return {"tensor": 4, "bit": 57, "byte": 8, "reconstruct": 1,
+            "cmp_prefix": 57, "cmp_final": 1, "digit_key": 16,
+            "output_eq": 2}
 
 
 def build_stage_b_circuit(ring, m=57, q_host=None):
@@ -199,16 +226,19 @@ def build_stage_b_circuit(ring, m=57, q_host=None):
     Pw = ix["p"]
 
     # -- Block 1: raw tensor (Stage A's four gates).  d0, d1, d2 are
-    #    INTERMEDIATE wires here; the fold d1 - w rides on g2's output
-    #    form (Stage A's selector-table trick), which is why no extra
-    #    linear row is spent on it.
+    #    INTERMEDIATE wires here; the fold d1 = c0*c1' + c1*c0' - w
+    #    rides on g2's output form (Stage A's selector-table trick),
+    #    which is why no extra linear row is spent on it.
     c.add_gate("g0_d0", {c0: one}, {c0p: one}, {d0: one})
     c.add_gate("g1_w", {c0: one}, {c1p: one}, {w: one})
     c.add_gate("g2_d1", {c1: one}, {c0p: one},
                {d1: one, w: neg_one})
     c.add_gate("g3_d2", {c1: one}, {c1p: one}, {d2: one})
 
-    # -- Block 2a: bit conditions b_i * (b_i - 1) = 0.
+    # -- Block 2a: bit conditions b_i * (b_i - 1) = 0.  Registered
+    #    directly as a zero-output equality row: the ONE wire may NOT
+    #    appear on the output side here (the right side is genuinely
+    #    ZERO, not ONE).
     for i in range(m):
         bw = B[i]
         c.constraints.append((f"bit_{i}", {bw: one},
@@ -284,96 +314,76 @@ def build_stage_b_circuit(ring, m=57, q_host=None):
         form[ix["pa"][k]] = one
     c.add_linear("out_u1", form)
 
+    total, groups = measure_stage_b_rows(c)
+    assert groups == _stage_b_row_groups(), \
+        f"Stage B row breakdown drift: {total} rows {groups}"
     return c, wires
 
 
-def stage_b_scalar_constraints(ring, m=57, q_host=None):
-    """The SAME composed constraints as build_stage_b_circuit, in the
-    scalar-coefficient description the nine-wire engine consumes:
-    coefficients are plain ints in Z_q (a wire's value is its full R
-    element), so a linear equality like the byte rows is a genuine
-    coefficientwise linear relation.  Returns (gates, wires) with gates
-    the (name, L, R, O) triples of (wire -> int-coeff) dicts.
+def _scalarize_form(form, ring, wire_names):
+    """One ring-product form dict (wire -> ring element) into a
+    coefficientwise scalar form (wire -> int mod q).
 
-    The ring-product compiler (build_stage_b_circuit) and this
-    description are cross-checked constraint-for-constraint in
-    test_stage_b.py, so the two cannot drift silently."""
-    if q_host is None:
-        raise ValueError("q_host is required (comparator bound)")
-    assert isinstance(q_host, int) and (q_host - 1).bit_length() == m
-    ix = wire_index_lists(m)
-    one, neg_one = 1, ring.q - 1
-    c0, c1, c0p, c1p = ix["inputs"][:4]
-    w, d0, d1, d2 = ix["w"], ix["d0"], ix["d1"], ix["d2"]
-    u0, u1 = ix["u"]
-    B, Pw = ix["b"], ix["p"]
-    A = [W_EV + 2 * k for k in range(8)]
-    Eevk = [W_EV + 2 * k + 1 for k in range(8)]
+    Every Stage B coefficient is a constant ring element (x, 0, ...,
+    0) or the ring ONE wire's identity (1, 0, ..., 0), whose slot-0
+    coefficient IS its value; the wire-level scalar contribution of
+    (wire, coefficient) under the ring product is therefore exactly
+    coefficient[0] mod q.  The wire-0 (ONE) wire carries the value 1
+    itself, so its contribution is the coefficient itself -- including
+    the compiler's built-in +ONE, which the scalar engine's public one
+    wire supplies at value 1 exactly as the ring engine's does.  Any
+    nonzero non-constant coefficient would NOT reduce to its slot-0
+    entry under the negacyclic product and is rejected: the conversion
+    must stay semantics-preserving."""
+    out = {}
+    for k, coeff in form.items():
+        if all(x == 0 for x in coeff[1:]):
+            v = coeff[0] % ring.q
+            if v:
+                out[k] = v
+            continue
+        raise ValueError(f"non-constant coefficient on wire {k}: the "
+                         "scalar compilation is only defined for "
+                         "constant-polynomial ring coefficients")
+    return out
+
+
+def ring_to_scalar_gates(circuit):
+    """Deterministically compile a `circuit_qrp.Circuit` (ring-product
+    linear forms) into the scalar-coefficient gate triples
+    (name, L, R, O) consumed by `to_nine_wire_circuit` /
+    `nine_wire_circuit.Circuit`: each form coefficient's contribution is
+    its slot-0 scalar (see `_scalarize_form`).  This is the ONE
+    conversion path from the canonical ring circuit to the engine
+    representation; no hand-maintained second implementation exists."""
+    names = circuit.wire_names
     gates = []
-    # Block 1: raw tensor (the same four gates as the ring compiler)
-    gates.append(("g0_d0", {c0: 1}, {c0p: 1}, {d0: 1}))
-    gates.append(("g1_w", {c0: 1}, {c1p: 1}, {w: 1}))
-    gates.append(("g2_d1", {c1: 1}, {c0p: 1}, {d1: 1, w: neg_one}))
-    gates.append(("g3_d2", {c1: 1}, {c1p: 1}, {d2: 1}))
-    # Block 2a: bit conditions b*(b-1) = 0
-    for i in range(m):
-        gates.append((f"bit_{i}", {B[i]: 1}, {B[i]: 1, 0: neg_one},
-                      {}))
-    # Block 2b: packed byte equalities (coefficientwise)
-    for k in range(8):
-        form = {ix["P"][k]: 1}
-        for r in range(8):
-            i = 8 * k + r
-            if i >= m:
-                break
-            form[B[i]] = (ring.q - (1 << r)) % ring.q
-        gates.append((f"byte_{k}", form, {}, {}))
-    # Block 3: native reconstruction d2 = sum_k 256^k D_k
-    form = {d2: 1}
-    for k in range(8):
-        form[ix["D"][k]] = (ring.q - 256 ** k % ring.q) % ring.q
-    gates.append(("reconstruct", form, {}, {}))
-    # Block 4: MSB-first comparison against q_host
-    def _addf(f, g):
-        out = dict(f)
-        for k, v in g.items():
-            out[k] = (out.get(k, 0) + v) % ring.q
-            if out[k] == 0:
-                del out[k]
-        return out
+    for name, left, right, out in circuit.constraints:
+        gates.append((name,
+                      _scalarize_form(left, circuit.ring, names),
+                      _scalarize_form(right, circuit.ring, names),
+                      _scalarize_form(out, circuit.ring, names)))
+    return gates
 
-    eq_form = {0: 1}
-    lt_terms = {}
-    for i in range(m - 1, -1, -1):
-        gates.append((f"cmp_p_{i}", eq_form, {B[i]: 1}, {Pw[i]: 1}))
-        if (q_host >> i) & 1:
-            lt_terms = _addf(lt_terms, eq_form)
-            lt_terms = _addf(lt_terms, {Pw[i]: neg_one})
-            eq_form = {Pw[i]: 1}
-        else:
-            nxt = dict(eq_form)
-            prev = nxt.get(Pw[i], 0)
-            nxt[Pw[i]] = (prev - 1) % ring.q
-            if nxt[Pw[i]] == 0:
-                del nxt[Pw[i]]
-            eq_form = nxt
-    lt_terms = _addf(lt_terms, {0: neg_one})
-    gates.append(("cmp_final", lt_terms, {}, {}))
-    # Block 5: switch under the expected key + output equalities
-    for k in range(8):
-        gates.append((f"pb_{k}", {ix["D"][k]: 1}, {Eevk[k]: 1},
-                      {ix["pb"][k]: 1}))
-        gates.append((f"pa_{k}", {ix["D"][k]: 1}, {A[k]: 1},
-                      {ix["pa"][k]: 1}))
-    form = {u0: 1, d0: neg_one}
-    for k in range(8):
-        form[ix["pb"][k]] = neg_one
-    gates.append(("out_u0", form, {}, {}))
-    form = {u1: 1, d1: neg_one}
-    for k in range(8):
-        form[ix["pa"][k]] = 1
-    gates.append(("out_u1", form, {}, {}))
-    return gates, ix
+
+def stage_b_scalar_constraints(ring, m=57, q_host=None):
+    """The composed Stage B constraints in the scalar-coefficient
+    description the nine-wire engine consumes, DERIVED from the
+    canonical ring circuit (`build_stage_b_circuit`) by the
+    deterministic conversion `ring_to_scalar_gates` -- there is no
+    second hand-written implementation of the same rows.  Returns
+    (gates, wires) with gates the (name, L, R, O) triples of
+    (wire -> int-coeff) dicts.
+
+    The ring circuit and this compiled description are cross-checked
+    constraint-for-constraint (gate count and order, wire ids and
+    roles, the fixed ONE wire, left/right/output forms and every
+    coefficient mod q) by the lightweight equivalence tests in
+    `test_stage_b.py`, so the two cannot drift silently."""
+    circuit, _wires = build_stage_b_circuit(ring, m=m, q_host=q_host)
+    gates = ring_to_scalar_gates(circuit)
+    assert len(gates) == circuit.gate_count()
+    return gates, wire_index_lists(m)
 
 
 def to_nine_wire_circuit(ring, gates, m=57):
