@@ -20,8 +20,10 @@ asymmetric, two-component form, per the user's BGV write-up (Bitdefender
                       deliberately NOT implemented (honest note below)
 
 Randomness policy: EVERY fresh secret (s, a, u) is drawn with true,
-unbiased uniform randomness (osurandom -- the operating system's CSPRNG
--- through a dedicated stream, independent of any demo seeding).
+unbiased uniform randomness via secrets.SystemRandom -- a FRESH CSPRNG
+draw per call (getrandbits over the OS entropy pool), NOT a single
+os.urandom-seeded Random reused across draws -- independent of any demo
+seeding.
 The write-up's "{-1, 0, 1}" secret choices are read as shorthand and NOT
 copied: a uniform ternary secret is weak (the ternary secret distribution
 loses ~ log2(3) bits per coordinate against LWE attacks), so s and u use
@@ -108,6 +110,7 @@ trusted from the algebra alone.  The additive-only demo parameters
 
 import os
 import random
+import secrets as _secrets
 
 
 class BGVParams:
@@ -128,10 +131,11 @@ class BGVParams:
         self.f = "X^%d + 1" % n
 
 
-# Dedicated TRUE-randomness stream: the OS CSPRNG, independent of any
-# demo-seeded Random objects.  All fresh secrets (s, a, u, e) are drawn
-# from this.
-_TRNG = random.Random(int.from_bytes(os.urandom(32), "big"))
+# Dedicated TRUE-randomness source: a FRESH CSPRNG draw per call
+# (secrets.SystemRandom -- getrandbits over the OS entropy pool), NOT a
+# seeded Random reused across draws.  All fresh secrets (s, a, u, e) are
+# drawn from this, independent of any demo-seeded Random objects.
+_TRNG = _secrets.SystemRandom()
 
 
 def _uniform_vector(q, n):

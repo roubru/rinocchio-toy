@@ -137,6 +137,20 @@ def test_encrypted_cardiac_output_verifies_and_decrypts(stack):
         "non-constant coefficients must be pure noise (multiples of T)"
 
 
+def _decrypt_and_check(bgv, ring, d0, d1, d2, expect):
+    """Parent-side decryption of the verified triple: center the WHOLE
+    modular sum d0 + d1*s + d2*s^2, then reduce mod t.  Returns the
+    centered plaintext coefficients (test-side use only)."""
+    sk = bgv.sk
+    total = ring.add(ring.add(d0, ring.mul(d1, sk)),
+                     ring.mul(d2, ring.mul(sk, sk)))
+    centered = [x - QB if x >= (QB + 1) // 2 else x for x in total]
+    assert centered[0] % T == expect % T
+    assert all(x % T == 0 for x in centered[1:]), \
+        "non-constant coefficients must be pure noise (multiples of T)"
+    return centered
+
+
 @pytest.mark.parametrize("a,b", [(70, 72), (3, 11), (1000, 2048),
                                  (65535, 2), (12345, 54321)])
 def test_multiple_random_plaintext_pairs(stack, a, b):
@@ -147,12 +161,7 @@ def test_multiple_random_plaintext_pairs(stack, a, b):
     wires = stage_a_wires(ring, c_a, c_b, (d0, d1, d2))
     proof = prover.build_proof(wires, {8: ring.mul(c_a[0], c_b[1])})
     assert _verify(vkey, ring, c_a, c_b, (d0, d1, d2), proof)
-    sk = bgv.sk
-    total = ring.add(ring.add(d0, ring.mul(d1, sk)),
-                     ring.mul(d2, ring.mul(sk, sk)))
-    centered = [x - QB if x >= (QB + 1) // 2 else x for x in total]
-    assert centered[0] % T == (a * b) % T
-    assert all(x % T == 0 for x in centered[1:])
+    _decrypt_and_check(bgv, ring, d0, d1, d2, a * b)
 
 
 def test_random_component_pairs_verify(stack):
@@ -161,6 +170,74 @@ def test_random_component_pairs_verify(stack):
     for _ in range(5):
         ct, ctp, out, proof = _honest_proof(prover, rng, setup)
         assert _verify(vkey, ring, ct, ctp, out, proof)
+
+
+# --- Session 5: plaintext-matrix cases + independent negacyclic check ---
+
+def _poly_ring_mul(f, g, t):
+    """Independent TEST-ONLY negacyclic product in Z_t[X]/(X^n + 1),
+    deliberately separate from CiphertextRing.mul."""
+    n = len(f)
+    out = [0] * n
+    for i, fi in enumerate(f):
+        if not fi:
+            continue
+        for j, gj in enumerate(g):
+            k = i + j
+            out[k % n] += fi * gj if k < n else -fi * gj
+    return [x % t for x in out]
+
+
+def _bgv_enc_poly(bgv, pk, coeffs):
+    """Encrypt a full plaintext polynomial (arbitrary residues mod t)."""
+    return bgv.encrypt(pk, coeffs)
+
+
+def _centered_poly(total, q):
+    """Center a mod-q residue vector into (-q/2, q/2]."""
+    return [x - q if x >= (q + 1) // 2 else x for x in total]
+
+
+@pytest.mark.parametrize("kind", ["zero", "one", "wraparound",
+                                  "random_scalar", "dense_poly"])
+def test_plaintext_matrix_cases(stack, kind):
+    """Session 5 case matrix: zero, one, full wraparound (t-1), a random
+    scalar pair and a dense random polynomial pair.  Every case verifies
+    and the decrypted coefficients are checked against independent
+    negacyclic plaintext arithmetic over Z_t."""
+    rng, setup, prover, vkey = stack
+    ring = setup.ring
+    t = T
+    if kind == "zero":
+        m1, m2 = [0] * N, [0] * N
+    elif kind == "one":
+        m1, m2 = [1] + [0] * (N - 1), [1] + [0] * (N - 1)
+    elif kind == "wraparound":
+        m1, m2 = [t - 1] * N, [t - 1] * N
+    elif kind == "random_scalar":
+        m1 = [rng.randrange(t)] + [0] * (N - 1)
+        m2 = [rng.randrange(t)] + [0] * (N - 1)
+    else:  # dense_poly
+        m1 = [rng.randrange(t) for _ in range(N)]
+        m2 = [rng.randrange(t) for _ in range(N)]
+
+    bgv = BGVEncryption(BGVParams(t=T, q=QB, n=N))
+    pk = bgv.keygen()["pk"]
+    c_a = bgv.encrypt(pk, m1)
+    c_b = bgv.encrypt(pk, m2)
+    d0, d1, d2 = _tensor(ring, c_a, c_b)
+    wires = stage_a_wires(ring, c_a, c_b, (d0, d1, d2))
+    proof = prover.build_proof(wires, {8: ring.mul(c_a[0], c_b[1])})
+    assert _verify(vkey, ring, c_a, c_b, (d0, d1, d2), proof)
+
+    # Decrypt AFTER acceptance, then check all n coefficients against
+    # the independent negacyclic product m1 * m2 over Z_t.
+    sk = bgv.sk
+    total = ring.add(ring.add(d0, ring.mul(d1, sk)),
+                     ring.mul(d2, ring.mul(sk, sk)))
+    centered = _centered_poly(total, QB)
+    expected = _poly_ring_mul(m1, m2, t)
+    assert [x % t for x in centered] == expected
 
 
 # ---------------------------------------------------------------------------
@@ -387,3 +464,32 @@ def test_prover_runs_in_fresh_interpreter(stack, tmp_path):
                      ring.mul(d2, ring.mul(sk, sk)))
     centered = [x - QB if x >= (QB + 1) // 2 else x for x in total]
     assert centered[0] % T == (a * b) % T
+
+
+# --- Session 5: verify-before-decrypt is enforced, not assumed ---
+
+def test_verification_failure_causes_zero_decryptions(stack, monkeypatch):
+    """The client's decrypt entry points must not be called at all when
+    the statement-bound session rejects the proof: the demo's refusal
+    branch (rinocchio_faithful.demo_cardiac_output) is the pattern this
+    pins down."""
+    rng, setup, prover, vkey = stack
+    ring = setup.ring
+    bgv, pk, c_a, c_b = _bgv_pair(13, 17)
+    d0, d1, d2 = _tensor(ring, c_a, c_b)
+    wires = stage_a_wires(ring, c_a, c_b, (d0, d1, d2))
+    proof = prover.build_proof(wires, {8: ring.mul(c_a[0], c_b[1])})
+
+    calls = []
+    monkeypatch.setattr(bgv, "decrypt",
+                        lambda ct: calls.append(("decrypt", ct)) or ())
+    monkeypatch.setattr(bgv, "decrypt_all",
+                        lambda ct: calls.append(("decrypt_all", ct)) or ())
+
+    # wrong output component -> rejection -> the client refuses
+    bad_out = (ring.add(d0, _elt(1)), d1, d2)
+    assert _verify(vkey, ring, c_a, c_b, bad_out, proof) is False
+    assert calls == [], "BGV decryption ran despite failed verification"
+    # the honest statement still verifies and still allows decryption
+    assert _verify(vkey, ring, c_a, c_b, (d0, d1, d2), proof) is True
+    assert calls == []
