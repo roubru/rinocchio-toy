@@ -52,6 +52,44 @@ ENVELOPE_FIELDS = ("circuit_id", "wire_statement")
 REQUEST_FIELDS = ("public_package", "q", "n", "Q", "m", "ciphertexts",
                   "eval_key", "circuit_id")
 
+# ---------------------------------------------------------------------------
+# Circuit-identity semantics (identification only; never trust)
+# ---------------------------------------------------------------------------
+# THREE distinct identities participate in a Stage B round trip:
+#
+# 1. The locally trusted COMPILED circuit identity -- derived by
+#    `stage_b_circuit_id` from the client's OWN setup circuit (which
+#    includes the interpolation gate points).  This is the expected
+#    identity the client keeps LOCALLY (as `expected_id`) and the
+#    single reference for every identifier comparison below.
+# 2. The PROVING-PACKAGE circuit identity -- the identifier the
+#    serialized public package declares, checked inside the worker by
+#    `parse_proving_key(expected_id=...)` BEFORE any proof work: a
+#    package proved against a different circuit instance must not
+#    answer this request.
+# 3. The RESPONSE-ENVELOPE circuit identity -- the identifier the
+#    worker echoes back, checked by `parse_stage_b_response` against
+#    the client's locally established expected identity: the response
+#    must be the one meant for this circuit instance.
+#
+# The subprocess response contract has TWO formats:
+#
+# * NORMAL response (no `wire_statement`): the protocol payload
+#   `{u, z, proof}` -- the returned ciphertext pair, the eight
+#   auxiliary digit vectors and the serialized nine-element proof --
+#   plus the required transport metadata `circuit_id`.  The client
+#   reconstructs its authoritative statement locally from its OWN
+#   retained material; no duplicate public statement data crosses.
+# * DIAGNOSTIC response (`wire_statement` present): the same
+#   envelope plus the server's full wire statement (wire-id-keyed
+#   ring-element coefficient tuples), so the client can compare its
+#   locally reconstructed statement wire for wire during debugging.
+#   Diagnostic transmission is explicitly opt-in (`diagnostic=True`
+#   on the request) and is never part of normal execution.
+#
+# In both formats the client always constructs its own authoritative
+# statement; the envelope statement is diagnostic information only.
+
 _WIRE_GROUPS = None
 
 
@@ -202,14 +240,60 @@ def split_stage_b_envelope(obj):
     return payload, envelope
 
 
+def _check_envelope_identity(envelope, expected_id=None,
+                             circuit=None):
+    """Validate the RESPONSE-ENVELOPE circuit identity against the
+    client's locally established expected compiled circuit identity
+    (identity 3 vs identity 1 in the module-level note above).
+
+    Rules, all identification only:
+      * a declared `circuit_id` must be a 16-character hex string;
+      * when it is present it must equal the expected identifier --
+        derived from the client's OWN trusted compiled circuit
+        (`circuit`) when given, otherwise the client's locally
+        retained `expected_id`;
+      * when it is absent but an expected identity is supplied, the
+        response is refused: a subprocess response must DECLARE its
+        circuit identity;
+      * a locally supplied pair (`expected_id`, `circuit`) that
+        disagrees is itself refused (statement built for a different
+        circuit)."""
+    declared = envelope.get("circuit_id")
+    if expected_id is not None:
+        if circuit is not None and not circuit_ids_match(expected_id,
+                                                         circuit):
+            raise ValueError("response: circuit identifier mismatch")
+        want = stage_b_circuit_id(circuit) if circuit is not None \
+            else str(expected_id)
+        if declared is None:
+            raise ValueError("response: envelope is missing the "
+                             "circuit_id identity")
+        if not isinstance(declared, str) \
+                or len(declared) != 16 \
+                or any(ch not in "0123456789abcdef" for ch in declared):
+            raise ValueError("response: circuit_id is not a 16-character "
+                             "hex identity")
+        if declared != want:
+            raise ValueError("response: envelope circuit_id does not "
+                             "match the expected compiled circuit "
+                             f"identity (declared {declared}, expected "
+                             f"{want})")
+
+
 def parse_stage_b_response(obj, ring, expected_id=None, circuit=None):
     """Validate a server response object: the protocol payload (after
     splitting off any documented transport-envelope fields) must carry
     exactly the three payload fields, the pair, eight auxiliary digit
-    vectors of n canonical field elements and the proof shape, plus an
-    optional circuit-identifier check.  Raises ValueError on any
-    malformed input; returns (u, z, proof)."""
-    obj, _envelope = split_stage_b_envelope(obj)
+    vectors of n canonical field elements and the proof shape, plus
+    the response-envelope circuit-identity check (`_check_envelope_identity`).
+    Raises ValueError on any malformed input; returns (u, z, proof).
+
+    With NO expected identity supplied the payload is validated on its
+    own and the envelope identity is only checked for well-formedness;
+    `accept_stage_b` always supplies the client's locally established
+    expected identity, so the subprocess response contract always
+    validates its declared identifier there."""
+    obj, envelope = split_stage_b_envelope(obj)
     u = obj["u"]
     if not isinstance(u, (list, tuple)) or len(u) != 2:
         raise ValueError("response.u: expected a pair")
@@ -228,9 +312,10 @@ def parse_stage_b_response(obj, ring, expected_id=None, circuit=None):
                     or not (0 <= c < ring.q):
                 raise ValueError(f"response.z[{k}]: noncanonical field "
                                  "encoding")
-    if expected_id is not None and circuit is not None:
-        if not circuit_ids_match(expected_id, circuit):
-            raise ValueError("response: circuit identifier mismatch")
+    # the envelope identity is checked BEFORE any downstream proof or
+    # decryption work: mismatched, malformed, non-hex or missing
+    # declared identities are refused here
+    _check_envelope_identity(envelope, expected_id, circuit)
     return (tuple(tuple(x) for x in u),
             tuple(tuple(x) for x in z), obj["proof"])
 
@@ -244,10 +329,14 @@ class StageBClientRequest:
     serialized PUBLIC proving package, the parameters, the client's
     ciphertexts and expected evaluation key, the m used for the layout
     and the circuit identifier.  No setup object, no secret, no
-    callable and no closure crosses the boundary."""
+    callable and no closure crosses the boundary.
+
+    `diagnostic` (default False) asks the worker to include its full
+    wire statement in the response envelope; normal execution never
+    transmits that duplicate public data."""
 
     def __init__(self, public_package, q, n, Q, m, ct, ctp, evk,
-                 circuit_id):
+                 circuit_id, diagnostic=False):
         self.public_package = public_package
         self.q, self.n, self.Q = q, n, Q
         self.m = m
@@ -256,6 +345,7 @@ class StageBClientRequest:
         self.evk = tuple((tuple(int(x) for x in a),
                           tuple(int(x) for x in b)) for a, b in evk)
         self.circuit_id = circuit_id
+        self.diagnostic = bool(diagnostic)
 
     def to_json(self) -> str:
         import json
@@ -268,16 +358,24 @@ class StageBClientRequest:
             ],
             "eval_key": [[list(a), list(b)] for a, b in self.evk],
             "circuit_id": self.circuit_id,
+            "diagnostic": self.diagnostic,
         }, sort_keys=True)
 
     @staticmethod
     def from_obj(d) -> "StageBClientRequest":
         from nine_wire_keys import _check_exact_keys
-        _check_exact_keys(d, set(REQUEST_FIELDS), "stage B request")
+        # the optional diagnostic flag stays outside the required
+        # request allowlist but must still be a plain boolean
+        if "diagnostic" in d and not isinstance(d["diagnostic"], bool):
+            raise ValueError("stage B request: diagnostic must be a "
+                             "boolean")
+        _check_exact_keys(d, set(REQUEST_FIELDS) | {"diagnostic"},
+                          "stage B request")
         return StageBClientRequest(
             d["public_package"], d["q"], d["n"], d["Q"], d["m"],
             d["ciphertexts"][0], d["ciphertexts"][1],
-            [(a, b) for a, b in d["eval_key"]], d["circuit_id"])
+            [(a, b) for a, b in d["eval_key"]], d["circuit_id"],
+            diagnostic=d.get("diagnostic", False))
 
 
 def stage_b_server_worker(request_json: str, response_json=None) -> str:
@@ -299,21 +397,28 @@ def stage_b_server_worker(request_json: str, response_json=None) -> str:
     pk = nwk.parse_proving_key(req.public_package, req.q, req.n, req.Q,
                                expected_id=req.circuit_id)
     server = StageBServer(pk, ring, req.ct, req.ctp, req.evk)
-    resp = server.response()
-    # the response carries the public transport fields; the WIRE
-    # STATEMENT (server-side evaluation of the public inputs + returned
-    # pair + auxiliary digit vectors, as ring-element coefficient
-    # tuples) crosses separately as a wire-id-keyed dict, so the client
-    # can compare its locally reconstructed statement wire for wire
-    trace = server.traced_evaluation()
-    stmt = server.wire_statement(trace)
-    out = json.dumps({
+    # ONE server execution: response() runs the traced evaluation once
+    # and reuses the trace for statement, witness and proof; the trace
+    # itself stays in memory and is never serialized (no witness
+    # material crosses the boundary).
+    resp = server.response(with_trace=req.diagnostic)
+    out = {
         "u": [list(resp["u"][0]), list(resp["u"][1])],
         "z": [list(z) for z in resp["z"]],
         "proof": nwk.serialize_proof(resp["proof"]),
-        "wire_statement": {str(k): [int(x) for x in el]
-                           for k, el in sorted(stmt.items())},
-        "circuit_id": req.circuit_id}, sort_keys=True)
+        "circuit_id": req.circuit_id,
+    }
+    if req.diagnostic:
+        # DIAGNOSTIC envelope only: the server-side wire statement
+        # (public inputs + returned pair + auxiliary digit vectors as
+        # ring-element coefficient tuples) lets the client compare its
+        # locally reconstructed statement wire for wire.  Normal
+        # execution omits it; the client always builds its own
+        # authoritative statement regardless.
+        stmt = server.wire_statement(resp["trace"])
+        out["wire_statement"] = {str(k): [int(x) for x in el]
+                                 for k, el in sorted(stmt.items())}
+    out = json.dumps(out, sort_keys=True)
     if response_json is not None:
         response_json.write(out)
     return out

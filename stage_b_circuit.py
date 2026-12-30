@@ -535,14 +535,24 @@ class StageBServer:
             wit[ix["pa"][k]] = trace["pa"][k]
         return wit
 
-    def response(self):
+    def response(self, with_trace=False):
         """The exact server output: (pair, eight auxiliary digit
         vectors, proof).  Proof construction checks the whole wire
-        assignment against every gate row first."""
+        assignment against every gate row first.
+
+        ONE traced evaluation feeds the statement, the witness and the
+        proof; `traced_evaluation` runs exactly once per response.
+        `with_trace=True` additionally returns the same trace under
+        the key "trace" (in-memory only, for diagnostics such as
+        `wire_statement`; nothing in a response dict is serialized as
+        wire data and no witness material ever appears here)."""
         trace = self.traced_evaluation()
         st = self.wire_statement(trace)
         proof = self.prover.build_proof(st, self.witness(trace))
-        return {"u": trace["u"], "z": trace["z"], "proof": proof}
+        out = {"u": trace["u"], "z": trace["z"], "proof": proof}
+        if with_trace:
+            out["trace"] = trace
+        return out
 
 
 def open_stage_b_session(vkey, ring, ct, ctp, evk, u, z):

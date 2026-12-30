@@ -98,19 +98,21 @@ def stack(ring):
 
 def _exec(ring, pk, bgv, evk, a=70, b=72):
     """One honest server execution: returns the ciphertexts, the
-    server response and the server's wire statement as plain data."""
+    server response and the server's wire statement as plain data.
+    ONE traced evaluation serves the response, the witness and the
+    diagnostic statement (same reuse the worker performs)."""
     ct = bgv.encrypt(bgv.pk, a)
     ctp = bgv.encrypt(bgv.pk, b)
     server = StageBServer(pk, ring, ct, ctp, evk)
-    resp = server.response()
-    trace = server.traced_evaluation()
-    stmt = server.wire_statement(trace)
+    resp = server.response(with_trace=True)
+    stmt = server.wire_statement(resp["trace"])
     return ct, ctp, resp, stmt
 
 
-def _payload(stack, pub_text, ct, ctp, circuit_id):
+def _payload(stack, pub_text, ct, ctp, circuit_id, diagnostic=False):
     req = sbc.StageBClientRequest(pub_text, Q3, N3, ENCQ, M3, ct, ctp,
-                                  stack.evk, circuit_id)
+                                  stack.evk, circuit_id,
+                                  diagnostic=diagnostic)
     return json.loads(req.to_json())
 
 
@@ -139,6 +141,22 @@ def _accept(stack, ct, ctp, response, decryptor=None):
                               stack.evk, response, decryptor)
 
 
+def _decrypt_stage_a_triple(bgv, triple):
+    """The existing Stage A triple decryption convention (the cardiac
+    demo): sum the three component products d0 + d1*s + d2*s^2 modulo q
+    FIRST, then center once -- centering each product separately would
+    add three ~q/2 wraps.  Returns the full centered plaintext vector
+    as residues mod t (all n coefficients)."""
+    from encoding_bgv import _center
+    q, t, sk = bgv.p.q, bgv.p.t, bgv.sk
+    d0, d1, d2 = triple
+    s2 = bgv._pmul(sk, sk)
+    acc = [(x + y + z) % q for x, y, z in
+           zip(d0, bgv._pmul(d1, sk), bgv._pmul(d2, s2))]
+    centered = [x - q if x >= (q + 1) // 2 else x for x in acc]
+    return tuple(x % t for x in centered)
+
+
 # ---------------------------------------------------------------------------
 # 1. Cross-process Stage B: fresh interpreter, public data only
 # ---------------------------------------------------------------------------
@@ -154,7 +172,8 @@ class TestCrossProcess:
         # the request carries the identity of the COMPILED proof
         # circuit from the client's OWN locally trusted setup
         payload = _payload(stack, pub_text, ct, ctp,
-                           sbc.stage_b_circuit_id(stack.c9))
+                           sbc.stage_b_circuit_id(stack.c9),
+                           diagnostic=True)
         assert payload["public_package"] == pub_text
         env = dict(os.environ)
         env["PYTHONPATH"] = os.path.dirname(os.path.abspath(__file__))
@@ -168,6 +187,8 @@ class TestCrossProcess:
             cwd=str(workdir), env=env, timeout=900)
         assert proc.returncode == 0, proc.stderr[-3000:]
         got = json.loads(proc.stdout)
+        # the DIAGNOSTIC envelope: payload + transport metadata + the
+        # diagnostic wire statement (opt-in, here explicitly on)
         assert set(got) == {"u", "z", "proof", "circuit_id",
                             "wire_statement"}
         # the server's wire statement travels as wire-id-keyed data
@@ -179,6 +200,39 @@ class TestCrossProcess:
         assert out["decrypted"][0] == 70 * 72
         assert out["clean"] is True
 
+    @pytest.mark.slow
+    def test_normal_response_carries_no_diagnostic_statement(
+            self, ring, stack, circuit, tmp_path):
+        """Normal execution (no diagnostic flag) transmits ONLY the
+        protocol payload and the required circuit-id metadata: the
+        duplicate public wire statement stays home.  The client still
+        accepts, because it reconstructs its own authoritative
+        statement locally."""
+        c, _w = circuit
+        pub_text = serialize_proving_key(stack.pk)
+        ct, ctp, resp, _stmt = _exec(ring, stack.pk, stack.bgv,
+                                     stack.evk)
+        payload = _payload(stack, pub_text, ct, ctp,
+                           sbc.stage_b_circuit_id(stack.c9))
+        assert payload["diagnostic"] is False
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.path.dirname(os.path.abspath(__file__))
+        proc = subprocess.run(
+            [sys.executable, "-m", "stage_b_client"],
+            input=json.dumps(payload), capture_output=True, text=True,
+            cwd=str(tmp_path), env=env, timeout=900)
+        assert proc.returncode == 0, proc.stderr[-3000:]
+        got = json.loads(proc.stdout)
+        # the normal response envelope: exactly payload + transport id
+        assert set(got) == {"u", "z", "proof", "circuit_id"}
+        # the echoed identity is the client's own compiled identity
+        assert got["circuit_id"] == sbc.stage_b_circuit_id(stack.c9)
+        # acceptance succeeds without any diagnostic data: the client
+        # builds its own authoritative statement from retained material
+        out = _accept(stack, ct, ctp, got)
+        assert out["accepted"] is True, out["reason"]
+        assert out["decrypted"][0] == 70 * 72
+
     def test_two_digit_views_recreated_locally(self, ring, stack,
                                                circuit, tmp_path):
         """The single transmitted vector per digit yields BOTH ring
@@ -188,8 +242,10 @@ class TestCrossProcess:
         # so the expensive proving happens once and outside it
         ct, ctp, resp, stmt = _exec(ring, stack.pk, stack.bgv,
                                     stack.evk)
+        # diagnostic transmission is explicitly requested here
         payload = _payload(stack, pub_text, ct, ctp,
-                           sbc.stage_b_circuit_id(stack.c9))
+                           sbc.stage_b_circuit_id(stack.c9),
+                           diagnostic=True)
         env = dict(os.environ)
         env["PYTHONPATH"] = os.path.dirname(os.path.abspath(__file__))
         proc = subprocess.run(
@@ -353,8 +409,11 @@ class TestOrdinaryProduct:
             assert out["decrypted"][0] % T3 == (70 + i) * 72 % T3
 
     def test_stage_a_and_b_on_same_encryption(self, ring, stack):
-        """Stage A and Stage B over the same freshly encrypted 70 and
-        72, each verified before its own decryption."""
+        """Stage A and Stage B over the SAME freshly encrypted inputs,
+        each proof verified BEFORE its own decryption, then ALL n
+        plaintext coefficients of the accepted Stage A triple, the
+        accepted Stage B pair and the independent test-only plaintext
+        product oracle compared coefficientwise (cardiac scalars)."""
         from nine_wire_stage_a import (WIRE_W, open_stage_a_session,
                                        stage_a_prover, stage_a_setup,
                                        stage_a_statement)
@@ -362,6 +421,7 @@ class TestOrdinaryProduct:
         params = RegevParams(q=Q3, Q=ENCQ, n=N3, depth=3, sigma=1,
                              lin_coeffs=Q3)
         a_setup = stage_a_setup(ring, params, rng)
+        # IDENTICAL encrypted inputs feed BOTH stages
         ct = stack.bgv.encrypt(stack.bgv.pk, 70)
         ctp = stack.bgv.encrypt(stack.bgv.pk, 72)
         d0, d1, d2 = BGVEncryption.tensor_product(ct, ctp, N3, Q3)
@@ -372,20 +432,68 @@ class TestOrdinaryProduct:
             stage_a_statement(ct, ctp, triple, ring), {WIRE_W: w_a})
         session_a = open_stage_a_session(a_setup.verification_key(),
                                          ring, ct, ctp, triple)
+        # verify the Stage A proof BEFORE any decryption
         assert session_a.verify(proof_a) is True
-        # Stage B on the same pair, then compare BOTH accepted
-        # plaintexts with the plaintext tensor triple coefficientwise
+        # the existing Stage A triple decryption convention: sum the
+        # component products mod q, then center once
+        plain_a = _decrypt_stage_a_triple(stack.bgv, triple)
+        # Stage B on the same pair; acceptance verifies the Stage B
+        # proof before its own single decryption of the returned pair
         server = StageBServer(stack.pk, ring, ct, ctp, stack.evk)
         resp = server.response()
         out = _accept(stack, ct, ctp, _response_dict(resp))
-        assert out["accepted"] is True
-        assert out["decrypted"][0] == 5040
+        assert out["accepted"] is True, out["reason"]
         assert out["clean"] is True
         # independent plaintext oracle over ALL n coefficients, kept
-        # OUTSIDE acceptance: the known messages 70 and 72 are
-        # multiplied here in the test
+        # OUTSIDE production acceptance: the known cardiac messages
+        # 70 and 72 are multiplied here in the test
         expected = (70 * 72 % T3,) + (0,) * (N3 - 1)
+        assert len(plain_a) == N3
+        assert len(out["decrypted"]) == N3
+        # all three agree coefficientwise over every plaintext
+        # coefficient
+        assert tuple(plain_a) == expected
         assert tuple(out["decrypted"]) == expected
+        assert tuple(plain_a) == tuple(out["decrypted"])
+
+    def test_stage_a_and_b_nonconstant_polynomials(self, ring, stack):
+        """The same equivalence for a nonconstant message polynomial:
+        both Stage A and Stage B are verified before their decryptions,
+        and ALL n coefficients of the accepted plaintexts equal the
+        independent negacyclic product oracle computed in the test."""
+        from nine_wire_stage_a import (WIRE_W, open_stage_a_session,
+                                       stage_a_prover, stage_a_setup,
+                                       stage_a_statement)
+        rng = random.Random(SEED + 11)
+        params = RegevParams(q=Q3, Q=ENCQ, n=N3, depth=3, sigma=1,
+                             lin_coeffs=Q3)
+        a_setup = stage_a_setup(ring, params, rng)
+        m = tuple(rng.randrange(T3) for _ in range(N3))
+        m2 = tuple(rng.randrange(T3) for _ in range(N3))
+        # identical encrypted inputs for both stages
+        ct = stack.bgv.encrypt(stack.bgv.pk, m)
+        ctp = stack.bgv.encrypt(stack.bgv.pk, m2)
+        d0, d1, d2 = BGVEncryption.tensor_product(ct, ctp, N3, Q3)
+        triple = (d0, d1, d2)
+        prover_a = stage_a_prover(a_setup.public_key())
+        w_a = ring.mul(ct[0], ctp[1])
+        proof_a = prover_a.build_proof(
+            stage_a_statement(ct, ctp, triple, ring), {WIRE_W: w_a})
+        session_a = open_stage_a_session(a_setup.verification_key(),
+                                         ring, ct, ctp, triple)
+        assert session_a.verify(proof_a) is True
+        plain_a = _decrypt_stage_a_triple(stack.bgv, triple)
+        server = StageBServer(stack.pk, ring, ct, ctp, stack.evk)
+        resp = server.response()
+        out = _accept(stack, ct, ctp, _response_dict(resp))
+        assert out["accepted"] is True, out["reason"]
+        # independent negacyclic oracle over ALL n coefficients,
+        # computed in the test -- never inside acceptance
+        expected = tuple(x % T3 for x in _pmul(m, m2, N3, T3))
+        assert len(plain_a) == N3 and len(out["decrypted"]) == N3
+        assert tuple(plain_a) == expected
+        assert tuple(out["decrypted"]) == expected
+        assert tuple(plain_a) == tuple(out["decrypted"])
 
 # ---------------------------------------------------------------------------
 # 3. Rejection: changed data (regression) kept distinct from invalid
@@ -402,9 +510,9 @@ class TestRejection:
         ct = stack.bgv.encrypt(stack.bgv.pk, 70)
         ctp = stack.bgv.encrypt(stack.bgv.pk, 72)
         server = StageBServer(stack.pk, ring, ct, ctp, stack.evk)
-        resp = server.response()
-        trace = server.traced_evaluation()
-        return ct, ctp, _response_dict(resp, server.wire_statement(trace))
+        resp = server.response(with_trace=True)
+        return ct, ctp, _response_dict(resp, server.wire_statement(
+            resp["trace"]))
 
     def test_honest_control_accepted(self, ring, stack, base):
         ct, ctp, resp = base
@@ -557,6 +665,116 @@ class TestRejection:
                                  ctp, stack.evk, resp,
                                  circuit=other,
                                  expected_id=own_id)
+        assert out["accepted"] is False and out["decrypted"] is None
+
+    def _base_with_id(self, ring, stack, base):
+        """A NORMAL-format response (payload + transport circuit id,
+        no diagnostic wire statement) that declares the client's OWN
+        compiled circuit identity.  Rebuilt fresh here so it never
+        disturbs the shared `base` fixture."""
+        ct = stack.bgv.encrypt(stack.bgv.pk, 70)
+        ctp = stack.bgv.encrypt(stack.bgv.pk, 72)
+        resp = StageBServer(stack.pk, ring, ct, ctp,
+                            stack.evk).response()
+        got = _response_dict(resp)
+        got["circuit_id"] = sbc.stage_b_circuit_id(stack.c9)
+        return ct, ctp, got
+
+    def test_response_envelope_circuit_id_accepted(self, ring, stack,
+                                                   base):
+        """The correct response-envelope identity (the client's own
+        compiled circuit identity) passes the subprocess response
+        contract and the response is accepted."""
+        ct, ctp, got = self._base_with_id(ring, stack, base)
+        # direct parse: the declared identity satisfies the contract
+        u, z, _proof = sbc.parse_stage_b_response(
+            got, ring, expected_id=sbc.stage_b_circuit_id(stack.c9))
+        assert len(u) == 2 and len(z) == 8
+        out = sbc.accept_stage_b(stack.vk, stack.ring, stack.bgv, ct,
+                                 ctp, stack.evk, got,
+                                 expected_id=sbc.stage_b_circuit_id(
+                                     stack.c9))
+        assert out["accepted"] is True, out["reason"]
+        assert out["decrypted"][0] == 5040
+
+    @pytest.mark.parametrize("declared", [
+        "0123456789abcdef",              # well-formed, wrong circuit
+        "0" * 16,                        # well-formed, all-zero
+        "not-hex-string",                # malformed characters
+        "ABCDEF0123456789",              # uppercase is not canonical
+        "abc",                           # too short
+        "abc0123456789abcdef0",          # too long
+        12345,                           # not a string
+        None,                            # present but not an identity
+    ])
+    def test_mismatched_envelope_circuit_id_rejected(self, ring, stack,
+                                                     base, declared):
+        """A response whose declared envelope identity does not match
+        the client's locally established expected identity is refused
+        before any proof verification or BGV decryption."""
+        ct, ctp, got = self._base_with_id(ring, stack, base)
+        got["circuit_id"] = declared
+        out = sbc.accept_stage_b(stack.vk, stack.ring, stack.bgv, ct,
+                                 ctp, stack.evk, got,
+                                 expected_id=sbc.stage_b_circuit_id(
+                                     stack.c9))
+        assert out["accepted"] is False, declared
+        assert out["decrypted"] is None
+        assert "circuit" in out["reason"]
+
+    def test_missing_envelope_circuit_id_rejected(self, ring, stack,
+                                                  base):
+        """With an expected identity supplied, a response that fails
+        to DECLARE its envelope identity is refused: the subprocess
+        response contract requires the declaration."""
+        ct, ctp, _resp = base
+        got, _env = sbc.split_stage_b_envelope(_resp)
+        assert "circuit_id" not in got
+        with pytest.raises(ValueError, match="missing"):
+            sbc.parse_stage_b_response(
+                got, ring,
+                expected_id=sbc.stage_b_circuit_id(stack.c9))
+        out = sbc.accept_stage_b(stack.vk, stack.ring, stack.bgv, ct,
+                                 ctp, stack.evk, got,
+                                 expected_id=sbc.stage_b_circuit_id(
+                                     stack.c9))
+        assert out["accepted"] is False and out["decrypted"] is None
+
+    def test_envelope_identity_checked_without_circuit_argument(
+            self, ring, stack, base):
+        """The envelope identity is validated against the locally
+        retained expected_id alone (no compiled circuit object
+        needed); a mismatch is still refused before decryption."""
+        ct, ctp, got = self._base_with_id(ring, stack, base)
+        want = sbc.stage_b_circuit_id(stack.c9)
+        out = sbc.accept_stage_b(stack.vk, stack.ring, stack.bgv, ct,
+                                 ctp, stack.evk, got, expected_id=want)
+        assert out["accepted"] is True, out["reason"]
+        got["circuit_id"] = ("0" if want[0] != "0" else "1") + want[1:]
+        out = sbc.accept_stage_b(stack.vk, stack.ring, stack.bgv, ct,
+                                 ctp, stack.evk, got, expected_id=want)
+        assert out["accepted"] is False and out["decrypted"] is None
+
+    def test_expected_and_local_circuit_disagreement_refused(self,
+                                                             ring,
+                                                             stack,
+                                                             base):
+        """When the locally supplied pair (expected_id, circuit) is
+        itself inconsistent, the response is refused regardless of
+        the declared envelope identity."""
+        ct, ctp, resp = base
+        got = {k: resp[k] for k in ("u", "z", "proof")}
+        # expected_id matches the response's declared identity, but the
+        # client's OWN trusted compiled circuit is a different instance
+        from nine_wire_circuit import stage_a_circuit
+        other = stage_a_circuit(ring, None)
+        other.gate_points = tuple(ring.sample_unit()
+                                  for _ in range(other.n_gates))
+        out = sbc.accept_stage_b(stack.vk, stack.ring, stack.bgv, ct,
+                                 ctp, stack.evk, got,
+                                 circuit=other,
+                                 expected_id=sbc.stage_b_circuit_id(
+                                     stack.c9))
         assert out["accepted"] is False and out["decrypted"] is None
 
     def test_abstract_fingerprint_still_available(self, circuit):
@@ -786,6 +1004,60 @@ class TestVerifierPath:
         assert out["accepted"] is False
         assert out["decrypted"] is None
 
+    def test_one_response_invokes_traced_evaluation_once(
+            self, ring, stack, monkeypatch):
+        """ONE ordinary server request invokes traced_evaluation
+        exactly once: response() reuses that single trace for the
+        statement, the witness and the proof."""
+        ct = stack.bgv.encrypt(stack.bgv.pk, 70)
+        ctp = stack.bgv.encrypt(stack.bgv.pk, 72)
+        server = StageBServer(stack.pk, ring, ct, ctp, stack.evk)
+        events = []
+        import stage_b_circuit as sbc_mod
+        real_tev = sbc_mod.StageBServer.traced_evaluation
+
+        def counted_tev(self):
+            events.append("traced_evaluation")
+            return real_tev(self)
+
+        monkeypatch.setattr(sbc_mod.StageBServer,
+                            "traced_evaluation", counted_tev)
+        import nine_wire_proof as nwp_mod
+        real_stmt = sbc_mod.StageBServer.wire_statement
+        real_wit = sbc_mod.StageBServer.witness
+        real_build = nwp_mod.NineWireProver.build_proof
+
+        def counted_stmt(self, trace):
+            events.append("wire_statement")
+            return real_stmt(self, trace)
+
+        def counted_wit(self, trace):
+            events.append("witness")
+            return real_wit(self, trace)
+
+        def counted_build(self, statement, witness):
+            events.append("build_proof")
+            return real_build(self, statement, witness)
+
+        monkeypatch.setattr(sbc_mod.StageBServer, "wire_statement",
+                            counted_stmt)
+        monkeypatch.setattr(sbc_mod.StageBServer, "witness",
+                            counted_wit)
+        monkeypatch.setattr(nwp_mod.NineWireProver, "build_proof",
+                            counted_build)
+        resp = server.response()
+        # statement, witness and proof all derive from the SAME single
+        # traced evaluation
+        assert events == ["traced_evaluation", "wire_statement",
+                          "witness", "build_proof"]
+        # and the response carries no trace or witness material: just
+        # the three protocol fields
+        assert set(resp) == {"u", "z", "proof"}
+        # the opt-in diagnostic trace key stays in memory only
+        resp2 = server.response(with_trace=True)
+        assert set(resp2) == {"u", "z", "proof", "trace"}
+        assert resp2["u"] == resp["u"]
+
 
 # ---------------------------------------------------------------------------
 # 5. The acceptance path is assert-free: python3 -O behaves identically
@@ -827,6 +1099,7 @@ def test_stage_b_request_json_round_trip():
 
     original = sbc.StageBClientRequest("pub", Q3, N3, ENCQ, M3,
                                        ct, ctp, evk, circuit_id)
+    assert original.diagnostic is False
     wire = json.loads(original.to_json())
     assert len(wire["ciphertexts"]) == 2
     assert len(wire["ciphertexts"][0]) == 2
@@ -847,6 +1120,19 @@ def test_stage_b_request_json_round_trip():
     assert reconstructed.q == Q3 and reconstructed.n == N3
     assert reconstructed.Q == ENCQ and reconstructed.m == M3
     assert reconstructed.public_package == "pub"
+    # the diagnostic flag defaults off and survives the round trip
+    assert wire["diagnostic"] is False
+    assert reconstructed.diagnostic is False
+    diag = sbc.StageBClientRequest("pub", Q3, N3, ENCQ, M3, ct, ctp,
+                                   evk, circuit_id, diagnostic=True)
+    assert json.loads(diag.to_json())["diagnostic"] is True
+    assert sbc.StageBClientRequest.from_obj(
+        json.loads(diag.to_json())).diagnostic is True
+    # a non-boolean diagnostic flag is refused
+    bad = json.loads(diag.to_json())
+    bad["diagnostic"] = "yes"
+    with pytest.raises(ValueError, match="boolean"):
+        sbc.StageBClientRequest.from_obj(bad)
 
 
 # ---------------------------------------------------------------------------
