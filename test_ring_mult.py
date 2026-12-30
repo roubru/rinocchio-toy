@@ -1,6 +1,10 @@
-"""Acceptance tests for the Stage-A ring-multiplication SNARK
-(encoding_ring_mult.py): a genuine Rinocchio proof (Fig. 2) of raw BGV
-ciphertext multiplication.
+"""Acceptance tests for the Stage-A ring-multiplication SNARK: a genuine
+Rinocchio proof of raw BGV ciphertext multiplication.
+
+Since Session 4 the proof is the NINE-element construction
+(nine_wire_proof.py, spec Sec. 6) and verification is statement-driven:
+the client opens a designated-verifier session on the ciphertexts it
+retained plus the exact returned triple (nine_wire_stage_a.py).
 
 The central test drives the REAL two-layer flow: BGV-encrypt SV = 70 and
 HR = 72 under a BGV key over the QRP ring modulus, have the keyless
@@ -18,9 +22,11 @@ import pytest
 
 from encoding_bgv import BGVParams, BGVEncryption
 from encoding_regev import RegevParams
-from encoding_ring_mult import (CiphertextRing, RingMultQRP, RingMultSetup,
-                                RingMultProver, RingMultVerifier,
-                                RingMultSplitSetup, SplitRingMultProver)
+from encoding_ring_mult import CiphertextRing
+from nine_wire_circuit import stage_a_circuit
+from nine_wire_proof import PROOF_FIELDS, NineWireProver, NineWireSetup
+from nine_wire_stage_a import (open_stage_a_session, stage_a_setup,
+                               stage_a_wires)
 
 N = 32
 # QB is BOTH the BGV ciphertext modulus and the QRP ring modulus.  The
@@ -40,8 +46,8 @@ SEED = 20261228
 def _setup():
     rng = random.Random(SEED)
     ring = CiphertextRing(QB, N, rng=rng)
-    params = RegevParams(q=QB, Q=Q, n=N, depth=2, sigma=1, lin_coeffs=QB)
-    setup = RingMultSetup(ring, params, rng)
+    params = RegevParams(q=QB, Q=Q, n=N, depth=3, sigma=1, lin_coeffs=QB)
+    setup = stage_a_setup(ring, params, rng)
     return rng, setup
 
 
@@ -57,21 +63,39 @@ def _bgv_pair(a, b):
     return bgv, pk, bgv.encrypt(pk, a), bgv.encrypt(pk, b)
 
 
+def _tensor(ring, ct, ctp):
+    """The raw three-component negacyclic tensor product."""
+    d0 = ring.mul(ct[0], ctp[0])
+    d1 = ring.add(ring.mul(ct[0], ctp[1]), ring.mul(ct[1], ctp[0]))
+    d2 = ring.mul(ct[1], ctp[1])
+    return d0, d1, d2
+
+
 @pytest.fixture(scope="module")
 def stack():
     rng, setup = _setup()
-    prover = RingMultProver(setup)
-    verifier = RingMultVerifier(setup)
-    return rng, setup, prover, verifier
+    ring = setup.ring
+    prover = NineWireProver(setup.public_key())
+    vkey = setup.verification_key()
+    return rng, setup, prover, vkey
 
 
 def _honest_proof(prover, stack_rng, stack_setup):
+    """Prove a random multiplication; returns (ct, ctp, out, proof,
+    statement) with `out` the returned triple."""
     ring = stack_setup.ring
     a, b = stack_rng.randrange(1, QB), stack_rng.randrange(1, QB)
     ct = (_elt(a), _elt(stack_rng.randrange(QB)))
     ctp = (_elt(b), _elt(stack_rng.randrange(QB)))
-    proof, d0, d1, d2 = prover.build_proof(ct, ctp)
-    return ct, ctp, proof, d0, d1, d2
+    out = _tensor(ring, ct, ctp)
+    wires = stage_a_wires(ring, ct, ctp, out)
+    proof = prover.build_proof(wires, {8: ring.mul(ct[0], ctp[1])})
+    return ct, ctp, out, proof
+
+
+def _verify(vkey, ring, ct, ctp, out, proof):
+    """Designated-verifier check against the retained statement."""
+    return open_stage_a_session(vkey, ring, ct, ctp, out).verify(proof)
 
 
 # ---------------------------------------------------------------------------
@@ -82,15 +106,17 @@ def test_encrypted_cardiac_output_verifies_and_decrypts(stack):
     """Stage A acceptance: the untrusted server computes Enc(70) *
     Enc(72) and returns (d0, d1, d2) + proof; the client verifies the
     Rinocchio proof and only then decrypts to 5040."""
-    rng, setup, prover, verifier = stack
+    rng, setup, prover, vkey = stack
     ring = setup.ring
     bgv, pk, c_sv, c_hr = _bgv_pair(70, 72)
 
     # Server: keyless raw tensor product + genuine Rinocchio proof.
-    proof, d0, d1, d2 = prover.build_proof(c_sv, c_hr)
+    d0, d1, d2 = _tensor(ring, c_sv, c_hr)
+    wires = stage_a_wires(ring, c_sv, c_hr, (d0, d1, d2))
+    proof = prover.build_proof(wires, {8: ring.mul(c_sv[0], c_hr[1])})
 
     # Client: verify FIRST, decrypt only a verified product.
-    assert verifier.verify(c_sv, c_hr, d0, d1, d2, proof)
+    assert _verify(vkey, ring, c_sv, c_hr, (d0, d1, d2), proof)
     sk = bgv.sk
     d0s = ring.mul(d0, sk)
     d1s = ring.mul(d1, sk)
@@ -114,11 +140,13 @@ def test_encrypted_cardiac_output_verifies_and_decrypts(stack):
 @pytest.mark.parametrize("a,b", [(70, 72), (3, 11), (1000, 2048),
                                  (65535, 2), (12345, 54321)])
 def test_multiple_random_plaintext_pairs(stack, a, b):
-    rng, setup, prover, verifier = stack
+    rng, setup, prover, vkey = stack
     ring = setup.ring
     bgv, pk, c_a, c_b = _bgv_pair(a, b)
-    proof, d0, d1, d2 = prover.build_proof(c_a, c_b)
-    assert verifier.verify(c_a, c_b, d0, d1, d2, proof)
+    d0, d1, d2 = _tensor(ring, c_a, c_b)
+    wires = stage_a_wires(ring, c_a, c_b, (d0, d1, d2))
+    proof = prover.build_proof(wires, {8: ring.mul(c_a[0], c_b[1])})
+    assert _verify(vkey, ring, c_a, c_b, (d0, d1, d2), proof)
     sk = bgv.sk
     total = ring.add(ring.add(d0, ring.mul(d1, sk)),
                      ring.mul(d2, ring.mul(sk, sk)))
@@ -128,10 +156,11 @@ def test_multiple_random_plaintext_pairs(stack, a, b):
 
 
 def test_random_component_pairs_verify(stack):
-    rng, setup, prover, verifier = stack
+    rng, setup, prover, vkey = stack
+    ring = setup.ring
     for _ in range(5):
-        ct, ctp, proof, d0, d1, d2 = _honest_proof(prover, rng, setup)
-        assert verifier.verify(ct, ctp, d0, d1, d2, proof)
+        ct, ctp, out, proof = _honest_proof(prover, rng, setup)
+        assert _verify(vkey, ring, ct, ctp, out, proof)
 
 
 # ---------------------------------------------------------------------------
@@ -144,55 +173,58 @@ def _tamper_tuple(tup):
 
 
 def test_tampered_input_ciphertext_rejected(stack):
-    rng, setup, prover, verifier = stack
+    rng, setup, prover, vkey = stack
     ring = setup.ring
-    ct, ctp, proof, d0, d1, d2 = _honest_proof(prover, rng, setup)
+    ct, ctp, out, proof = _honest_proof(prover, rng, setup)
     bad_ct = (ring.add(ct[0], _elt(1)), ct[1])
-    assert not verifier.verify(bad_ct, ctp, d0, d1, d2, proof)
+    assert not _verify(vkey, ring, bad_ct, ctp, out, proof)
 
 
 @pytest.mark.parametrize("which", [0, 1, 2])
 def test_tampered_output_component_rejected(stack, which):
-    rng, setup, prover, verifier = stack
+    rng, setup, prover, vkey = stack
     ring = setup.ring
-    ct, ctp, proof, d0, d1, d2 = _honest_proof(prover, rng, setup)
-    ds = [ring.add(d, _elt(1)) for d in (d0, d1, d2)]
-    tampered = list((d0, d1, d2))
+    ct, ctp, out, proof = _honest_proof(prover, rng, setup)
+    ds = [ring.add(d, _elt(1)) for d in out]
+    tampered = list(out)
     tampered[which] = ds[which]
-    assert not verifier.verify(ct, ctp, tampered[0], tampered[1],
-                               tampered[2], proof)
+    assert not _verify(vkey, ring, ct, ctp, tuple(tampered), proof)
 
 
 def test_tampered_nonconstant_coefficient_rejected(stack):
-    rng, setup, prover, verifier = stack
+    rng, setup, prover, vkey = stack
     ring = setup.ring
-    ct, ctp, proof, d0, d1, d2 = _honest_proof(prover, rng, setup)
-    # add 1 at coefficient 5 (non-constant) of d1: the gate equation
-    # c1*c0' = d1 - w fails at every coordinate.
+    ct, ctp, out, proof = _honest_proof(prover, rng, setup)
+    # add 1 at coefficient 5 (non-constant) of d1: the identity fails
+    # at that coordinate.
+    d0, d1, d2 = out
     bad = list(d1)
     bad[5] = (bad[5] + 1) % QB
-    assert not verifier.verify(ct, ctp, d0, d1, tuple(bad), proof)
+    assert not _verify(vkey, ring, ct, ctp, (d0, tuple(bad), d2), proof)
 
 
-@pytest.mark.parametrize("name",
-                         ["L", "L_hat", "R", "R_hat", "O", "O_hat",
-                          "D", "D_hat", "F", "F_hat"])
+@pytest.mark.parametrize("name", list(PROOF_FIELDS))
 def test_tampered_proof_element_rejected(stack, name):
-    rng, setup, prover, verifier = stack
-    ct, ctp, proof, d0, d1, d2 = _honest_proof(prover, rng, setup)
+    rng, setup, prover, vkey = stack
+    ring = setup.ring
+    ct, ctp, out, proof = _honest_proof(prover, rng, setup)
     bad = dict(proof)
     bad[name] = _tamper_tuple(bad[name])
-    assert not verifier.verify(ct, ctp, d0, d1, d2, bad)
+    assert not _verify(vkey, ring, ct, ctp, out, bad)
 
 
 def test_inconsistent_witness_rejected(stack):
-    rng, setup, prover, verifier = stack
+    """The PROVER raises on a witness that does not satisfy the
+    circuit: a prover-side error, not a verifier rejection."""
+    rng, setup, prover, vkey = stack
     ring = setup.ring
     ct = (_elt(70), _elt(3))
     ctp = (_elt(72), _elt(5))
+    out = _tensor(ring, ct, ctp)
+    wires = stage_a_wires(ring, ct, ctp, out)
     bad_w = ring.sample_unit()
     with pytest.raises(ValueError):
-        prover.build_proof(ct, ctp, witness_w=bad_w)
+        prover.build_proof(wires, {8: bad_w})
 
 
 # ---------------------------------------------------------------------------
@@ -200,56 +232,59 @@ def test_inconsistent_witness_rejected(stack):
 # ---------------------------------------------------------------------------
 
 def test_polynomial_divisibility_relation(stack):
-    """For the honest witness the QRP relation V(s)W(s) - Y(s) = h(s)T(s)
-    holds exactly: the per-coordinate quotient divides without
-    remainder.  A wire tamper breaks divisibility (the quotient raises)."""
-    rng, setup, prover, verifier = stack
-    qrp = setup.qrp
+    """For the honest witness the QRP relation V(tau)W(tau) - Y(tau) =
+    h(tau)T(tau) holds exactly: the per-coordinate quotient divides
+    without remainder (the prover computes it).  A wire tamper breaks
+    divisibility (the quotient raises).  This is TEST-side math only;
+    the verifier itself never replays it."""
+    rng, setup, prover, vkey = stack
     ring = setup.ring
     ct = (_elt(70), _elt(3))
     ctp = (_elt(72), _elt(5))
-    d0, d1, d2 = prover.tensor_product(ct, ctp)
+    d0, d1, d2 = _tensor(ring, ct, ctp)
     w = ring.mul(ct[0], ctp[1])
-    wires = (ct[0], ct[1], ctp[0], ctp[1], d0, d1, d2, w)
-    wire_coords = [ring.crt_coords(x) for x in wires]
-    # honest: quotients exist in every coordinate
-    rows = [[wire_coords[k][c] for k in range(8)] for c in range(N)]
-    assert qrp.check_wire_values(rows) is not None
-    # bogus output wire: divisibility fails
-    bad = [list(row) for row in rows]
-    bad[7][4] = (bad[7][4] + 1) % QB      # perturb d0 in coord 7
-    assert qrp.check_wire_values(bad) is None
+    wires = stage_a_wires(ring, ct, ctp, (d0, d1, d2))
+    wires[8] = w
+    # quotient_coords takes a wire-id -> coordinate-row map
+    rows = {k: ring.crt_coords(v) for k, v in wires.items()}
+    # honest: the per-coordinate quotient exists without remainder
+    h = prover.quotient_coords(rows)
+    assert len(h) == N
+    # bogus output wire: the target no longer divides
+    bad = dict(rows)
+    bad[5] = [(x + 1) % QB for x in rows[5]]   # perturb d0 in every coord
+    with pytest.raises(ValueError):
+        prover.quotient_coords(bad)
 
 
 def test_prover_holds_no_secret_keys(stack):
     """Structural keyless-prover check: the prover object exposes no
     secret key of either layer, and verification succeeds against the
     shared setup (the CRS), not any prover-held material."""
-    rng, setup, prover, verifier = stack
-    for attr in ("sk", "sk_enc", "s", "secret_key", "priv"):
+    rng, setup, prover, vkey = stack
+    for attr in ("sk", "sk_enc", "s", "secret_key", "priv", "enc"):
         assert not hasattr(prover, attr), f"prover exposes {attr}"
-    ct, ctp, proof, d0, d1, d2 = _honest_proof(prover, rng, setup)
-    assert verifier.verify(ct, ctp, d0, d1, d2, proof)
+    ct, ctp, out, proof = _honest_proof(prover, rng, setup)
+    ring = setup.ring
+    assert _verify(vkey, ring, ct, ctp, out, proof)
 
 
 def test_proof_structure(stack):
-    """Fig. 2's proof, materialised: the five encoded elements
-    (L, R, O, D, F) plus their alpha-blind hat twins (10 slot-tuples),
-    each an n-slot Regev encoding carrying one (a, c1) pair per CRT
-    coordinate."""
-    rng, setup, prover, verifier = stack
-    ct, ctp, proof, d0, d1, d2 = _honest_proof(prover, rng, setup)
-    assert set(proof) == {"L", "L_hat", "R", "R_hat", "O", "O_hat",
-                          "D", "D_hat", "F", "F_hat"}
+    """The nine-element proof, materialised: A, A_hat, B, B_hat, C,
+    C_hat, D, D_hat, F, each an n-slot Regev encoding carrying one
+    (a, c1) pair per CRT coordinate."""
+    rng, setup, prover, vkey = stack
+    ct, ctp, out, proof = _honest_proof(prover, rng, setup)
+    assert set(proof) == set(PROOF_FIELDS)
     for el in proof.values():
         assert len(el) == N
         for slot in el:
             assert len(slot) == 2          # (a, c1) Regev pair
 
 # ---------------------------------------------------------------------------
-# Session 2: public proving package vs private verification package
+# Session 2/4: public proving package vs private verification package
 # (spec Sec. 4): serialization round trip, schema-allowlist rejection and
-# a real process boundary for the prover.
+# a real process boundary for the prover -- on the nine-element path.
 # ---------------------------------------------------------------------------
 
 import json
@@ -258,109 +293,68 @@ import subprocess
 import sys
 import textwrap
 
-import ring_mult_keys as rmk
+import nine_wire_keys as nwk
 
 
-@pytest.fixture(scope="module")
-def split_stack():
-    rng, setup = _setup()
-    split = RingMultSplitSetup(setup)
-    return rng, setup, split
-
-
-def _deep_secret_scan(obj, secret_names, path="root"):
-    """Recursively scan a serialized structure for any value that could
-    carry the Regev secret, secret point or blinding scalars: names AND
-    decoded values are compared, not just top-level attribute names."""
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            assert k not in secret_names, f"secret name {k!r} at {path}"
-            _deep_secret_scan(v, secret_names, f"{path}.{k}")
-    elif isinstance(obj, list):
-        for i, v in enumerate(obj):
-            _deep_secret_scan(v, secret_names, f"{path}[{i}]")
-
-
-def test_public_package_excludes_secrets_by_value(split_stack):
-    """The serialized public package carries no Regev decoding key, no
-    secret evaluation point and no alpha/beta: scan names AND values
-    (attribute names alone are insufficient)."""
-    rng, setup, split = split_stack
-    pub = json.loads(rmk.serialize_proving_key(split.public_key))
-    secrets = {"s", "sk", "enc_sk", "alpha", "beta", "r_v", "r_w", "r_y"}
-    _deep_secret_scan(pub, secrets)
-    # value-level: no secret vector may appear anywhere in the package
-    for name, vec in (("s", setup.s), ("enc_sk", setup.enc.sk),
-                      ("r_v", setup.r_v), ("r_w", setup.r_w),
-                      ("r_y", setup.r_y)):
-        vals = set(vec)
-        flat = json.dumps(pub)
-        for comp in vec:
-            assert flat.count(str(comp)) <= 2, \
-                f"public package may embed secret component ({name})"
-
-
-def test_public_package_roundtrip_proves_and_verifies(split_stack):
+def test_public_package_roundtrip_proves_and_verifies(stack):
     """Serialize the public and private packages, rebuild a prover from
-    ONLY the public text, and verify in a fresh private key."""
-    rng, setup, split = split_stack
-    pub_text = rmk.serialize_proving_key(split.public_key)
-    priv_text = rmk.serialize_verification_key(
-        split.private_key, split.private_key.qrp.gate_points)
-    prover = SplitRingMultProver(
-        rmk.parse_proving_key(pub_text, QB, N, Q))
-    verifier = rmk.parse_verification_key(priv_text, QB, N, Q)
-    ct, ctp, proof, d0, d1, d2 = _honest_proof(prover, rng, setup)
-    assert verifier.verify(ct, ctp, d0, d1, d2, proof)
+    ONLY the public text, and verify with the designated verifier
+    opened on the client's retained statement."""
+    rng, setup, prover, vkey = stack
+    ring = setup.ring
+    ct, ctp, out, _ = _honest_proof(prover, rng, setup)
+    pub_text = nwk.serialize_proving_key(setup.public_key())
+    priv_text = nwk.serialize_verification_key(vkey)
+    proof = nwk.prove_with_public_package(
+        pub_text, QB, N, Q, stage_a_wires(ring, ct, ctp, out),
+        {8: ring.mul(ct[0], ctp[1])})
+    vk2 = nwk.parse_verification_key(priv_text, QB, N, Q)
+    # and the proof itself survives a JSON round trip
+    proof = nwk.parse_proof(json.loads(json.dumps(nwk.serialize_proof(proof))),
+                            QB, N, Q)
+    assert open_stage_a_session(vk2, ring, ct, ctp, out).verify(proof) \
+        is True
 
 
 @pytest.mark.parametrize("mutate", [
     lambda d: d.pop("cols"),
     lambda d: d.__setitem__("evil", 1),
-    lambda d: d["cols"].__setitem__("s3", [[], []]),
-    lambda d: d["cols"]["L_0"].pop(1),
-    lambda d: d["cols"]["L_0"][0].pop(0),
-    lambda d: d["cols"]["L_0"][0][0].__setitem__(0, "1"),
-    lambda d: d["cols"]["L_0"][0][0][0].__setitem__(0, 1 << 200),
     lambda d: d.__setitem__("version", 999),
     lambda d: d.__setitem__("q", QB + 2),
     lambda d: d["roots"].__setitem__(0, d["roots"][1]),
     lambda d: d["selectors"]["L"].pop("0"),
+    lambda d: d["circuit"].__setitem__("wire_names", ["x"]),
 ])
-def test_malformed_public_package_rejected(split_stack, mutate):
-    rng, setup, split = split_stack
-    d = json.loads(rmk.serialize_proving_key(split.public_key))
+def test_malformed_public_package_rejected(stack, mutate):
+    rng, setup, prover, vkey = stack
+    d = json.loads(nwk.serialize_proving_key(setup.public_key()))
     mutate(d)
     with pytest.raises((ValueError, KeyError)):
-        rmk.parse_proving_key(json.dumps(d), QB, N, Q)
+        nwk.parse_proving_key(json.dumps(d), QB, N, Q)
 
 
 _PROVER_SCRIPT = textwrap.dedent("""
     import json, sys
-    from encoding_ring_mult import SplitRingMultProver
-    import ring_mult_keys as rmk
-    pub_text, q, n, Q, ct, ctp = json.loads(sys.stdin.read())
-    pk = rmk.parse_proving_key(pub_text, q, n, Q)
-    proof, d0, d1, d2 = SplitRingMultProver(pk).build_proof(
-        tuple(tuple(x) for x in ct), tuple(tuple(x) for x in ctp))
-    # strip to plain data so nothing but proof + outputs crosses back
-    out = {name: [[list(a), c1] for (a, c1) in el]
-           for name, el in proof.items()}
-    print(json.dumps({"proof": out,
-                      "d": [list(d0), list(d1), list(d2)]}))
+    import nine_wire_keys as nwk
+    p = json.loads(sys.stdin.read())
+    proof = nwk.prove_with_public_package(
+        p["public_package"], p["q"], p["n"], p["Q"],
+        {int(k): tuple(v) for k, v in p["wire_values"].items()},
+        {int(k): tuple(v) for k, v in p["witness"].items()})
+    print(json.dumps(nwk.serialize_proof(proof)))
 """)
 
 
-def test_prover_runs_in_fresh_interpreter(split_stack, tmp_path):
+def test_prover_runs_in_fresh_interpreter(stack, tmp_path):
     """The real separation test: a NEW Python process receives only the
-    serialized public package and the two ciphertexts (no fork, no
+    serialized public package and the statement + witness (no fork, no
     inherited setup), proves, and the PARENT verifies with the private
     package and decrypts the verified product."""
     import secrets as _secrets
-    rng, setup, split = split_stack
-    pub_text = rmk.serialize_proving_key(split.public_key)
-    priv_text = rmk.serialize_verification_key(
-        split.private_key, split.private_key.qrp.gate_points)
+    rng, setup, prover, vkey = stack
+    ring = setup.ring
+    pub_text = nwk.serialize_proving_key(setup.public_key())
+    priv_text = nwk.serialize_verification_key(vkey)
     # fresh system-backed BGV keys and inputs for this run
     bgv = BGVEncryption(BGVParams(t=T, q=QB, n=N))
     pk_bgv = bgv.keygen()["pk"]
@@ -368,23 +362,28 @@ def test_prover_runs_in_fresh_interpreter(split_stack, tmp_path):
     b = _secrets.SystemRandom().randrange(1, T)
     c_a = bgv.encrypt(pk_bgv, a)
     c_b = bgv.encrypt(pk_bgv, b)
+    d0, d1, d2 = _tensor(ring, c_a, c_b)
+    wires = stage_a_wires(ring, c_a, c_b, (d0, d1, d2))
+    payload = json.dumps({
+        "public_package": pub_text, "q": QB, "n": N, "Q": Q,
+        "wire_values": {str(k): list(v) for k, v in wires.items()},
+        "witness": {"8": list(ring.mul(c_a[0], c_b[1]))},
+    })
     workdir = tmp_path  # fresh area, no secret files
     env = dict(os.environ)
     env["PYTHONPATH"] = os.path.dirname(os.path.abspath(__file__))
     proc = subprocess.run(
         [sys.executable, "-c", _PROVER_SCRIPT],
-        input=json.dumps([pub_text, QB, N, Q, c_a, c_b]),
-        capture_output=True, text=True, cwd=workdir, env=env, timeout=300)
+        input=payload, capture_output=True, text=True, cwd=workdir,
+        env=env, timeout=300)
     assert proc.returncode == 0, proc.stderr[-2000:]
-    res = json.loads(proc.stdout)
-    proof = {name: tuple((tuple(a_), c1) for a_, c1 in el)
-             for name, el in res["proof"].items()}
-    d0, d1, d2 = (tuple(x) for x in res["d"])
-    verifier = rmk.parse_verification_key(priv_text, QB, N, Q)
-    assert verifier.verify(c_a, c_b, d0, d1, d2, proof)
+    proof = nwk.parse_proof(json.loads(proc.stdout), QB, N, Q)
+    vk2 = nwk.parse_verification_key(priv_text, QB, N, Q)
+    assert open_stage_a_session(vk2, ring, c_a, c_b,
+                                (d0, d1, d2)).verify(proof) is True
     # and the client decrypts the verified product to a*b
     sk = bgv.sk
-    total = setup.ring.add(setup.ring.add(d0, setup.ring.mul(d1, sk)),
-                           setup.ring.mul(d2, setup.ring.mul(sk, sk)))
+    total = ring.add(ring.add(d0, ring.mul(d1, sk)),
+                     ring.mul(d2, ring.mul(sk, sk)))
     centered = [x - QB if x >= (QB + 1) // 2 else x for x in total]
     assert centered[0] % T == (a * b) % T

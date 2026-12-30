@@ -2,11 +2,12 @@
 paper's Sec. 5.1 / Fig. 1 (spec Sec. 6), over the generic circuit
 representation in nine_wire_circuit.py.
 
-This is a SEPARATE, typed construction.  The Session-2 path in
-encoding_ring_mult.py (RingMultSetup / SplitRingMultProver /
-RingMultVerifier and its L, R, O, D, D_hat, F, F_hat proof layout) keeps
-working untouched until Session 4 can switch both ends together; nothing
-here feeds an old verifier.
+This is a SEPARATE, typed construction and, since Session 4, the ONLY
+Stage-A verification path: the ten-element layout in
+encoding_ring_mult.py (L, R, O, D, D_hat, F, F_hat) is no longer used by
+the demo, the tests or the smoke harness.  Verification is
+statement-driven -- open a NineWireSession on the client's retained
+ciphertexts and the exact returned triple, then check a proof against it.
 
 Notation (spec Sec. 6)
 ---------------------
@@ -61,6 +62,24 @@ PROOF_FIELDS = ("A", "A_hat", "B", "B_hat", "C", "C_hat", "D", "D_hat",
 # and for the powers "Power[<i>]" / "PowerHat[<i>]".  Each table entry
 # is a (base, alpha-blind) pair; the prover only ever reads the base.
 SIDES = ("L", "R", "O")
+
+
+def slot_valid(slot, n, Q):
+    """Syntactic encoding validity (the encoding's in-image test): a
+    valid ciphertext is (a, c1) with a in Z_Q^n and c1 in Z_Q, and bool
+    is not an int here (bools would pass a range test silently)."""
+    if not isinstance(slot, tuple) or len(slot) != 2:
+        return False
+    a, c1 = slot
+    if isinstance(a, (str, bytes)) or not hasattr(a, "__len__") \
+            or len(a) != n:
+        return False
+    for ai in a:
+        if isinstance(ai, bool) or not isinstance(ai, int) \
+                or not (0 <= ai < Q):
+            return False
+    return (not isinstance(c1, bool) and isinstance(c1, int)
+            and 0 <= c1 < Q)
 
 
 def _poly_eval_row(coeffs, x, q):
@@ -517,7 +536,14 @@ class NineWireProver:
 class NineWireVerificationKey:
     """Private verification material: the Regev decoding key object, the
     secret point tau, the blinding units, the four independent alpha
-    factors and beta.  Never given to the prover."""
+    factors and beta.  Never given to the prover.
+
+    The PUBLIC-wire selector evaluations at tau (V_io, W_io, Y_io) are
+    precomputed here as the coordinate rows `io_coords[side][coord]`:
+    they depend only on the public statement, so verifying a proof is
+    O(n) per statement instead of O(|I| * n) per proof.  The circuit's
+    per-gate selector table is read only while building that row.
+    """
 
     def __init__(self, enc, ring, circuit, interp, tau, r_v, r_w, r_y,
                  alpha_v, alpha_w, alpha_y, alpha_h, beta):
@@ -534,103 +560,184 @@ class NineWireVerificationKey:
         self.alpha_y = alpha_y
         self.alpha_h = alpha_h
         self.beta = beta
+        # T(tau) per coordinate: the verifier's own, no gate replay
+        self.tau_coords = [ring.eval_at(tau, c) for c in range(ring.n)]
+        self.target_at_tau = [interp.target_at(c, self.tau_coords[c])
+                              for c in range(ring.n)]
+        self.r_v_coords = [ring.eval_at(r_v, c) for c in range(ring.n)]
+        self.r_w_coords = [ring.eval_at(r_w, c) for c in range(ring.n)]
+        self.r_y_coords = [ring.eval_at(r_y, c) for c in range(ring.n)]
 
-    def verifier(self):
-        return NineWireVerifier(self)
+    def _precompute_io_evals(self, wire_values):
+        """V_io / W_io / Y_io selector values at tau, as the row
+        io_coords[side][coord] = sum_{k in I} a_k * sel_side_k(tau),
+        for every coordinate.  `a_k` is the wire's CRT COORDINATE (its
+        evaluation at root coord), matching the CRT presentation the
+        selector polynomials and the proof live in."""
+        ring, circuit = self.ring, self.circuit
+        for w in circuit.public_wires:
+            if w not in wire_values:
+                raise ValueError(f"missing public wire {w}")
+        coords = {k: ring.crt_coords(wire_values[k])
+                  for k in circuit.public_wires}
+        # selector polynomial COEFFICIENT rows: evaluate them per
+        # coordinate without building Lagrange data on every call
+        sel_poly = {side: [[self.interp.selector_poly(side, k, c)
+                            for k in circuit.public_wires]
+                           for c in range(ring.n)]
+                    for side in SIDES}
+        out = {}
+        for side in SIDES:
+            row = []
+            for c in range(ring.n):
+                tau_c = self.tau_coords[c]
+                acc = 0
+                for i, k in enumerate(circuit.public_wires):
+                    acc += coords[k][c] * _poly_eval_row(
+                        sel_poly[side][c][i], tau_c, ring.q)
+                row.append(acc % ring.q)
+            out[side] = row
+        return out
+
+    def open(self, wire_values):
+        """Open a designated-verifier session bound to `wire_values`: the
+        public statement, i.e. the client's retained input ciphertexts
+        plus the exact returned output triple, keyed by public wire id.
+
+        The session precomputes the public selector evaluations for that
+        statement once, so the proof check itself is O(n).  The statement
+        is bound per session: this key object is never mutated, so a
+        check cannot be re-bound underneath an open session."""
+        return NineWireSession(self, wire_values)
 
 
-class NineWireVerifier:
-    """Designated-verifier check of the nine-element proof (spec Sec. 6
-    "Verify").
+class NineWireSession:
+    """A designated-verifier session bound to ONE public statement
+    (spec Sec. 6 "Verify").
 
-    Reads ONLY the private key, the public statement (the retained input
-    ciphertexts and the returned output ciphertexts), the public wire
-    values and the proof.  It never loops over the gate equations, never
-    reconstructs an intermediate wire, never recomputes a ciphertext
-    product and never divides P by T: it evaluates the public linear
-    forms and the small set of proof identities.
+    The statement is the client's own material: the input ciphertexts it
+    retained plus the EXACT returned triple it is about to decrypt,
+    keyed by public wire id.  Opening it precomputes the public selector
+    evaluations V_io, W_io, Y_io at tau once, so a proof check costs
+    O(n) ring operations instead of O(|I| * n).
+
+    Reads ONLY the private verification key and the statement.  It never
+    loops over the gate equations, never reconstructs an intermediate
+    wire, never recomputes a ciphertext product, never runs the encoding
+    switch and never divides P by T; it evaluates the public linear forms
+    and the small set of proof identities.
     """
 
-    def __init__(self, vkey: NineWireVerificationKey):
+    def __init__(self, vkey: NineWireVerificationKey, wire_values):
+        circuit = vkey.circuit
+        if not isinstance(wire_values, dict):
+            raise ValueError("statement: expected a wire id -> element map")
+        for w in circuit.public_wires:
+            if w not in wire_values:
+                raise ValueError(f"missing public wire {w}")
+            el = wire_values[w]
+            # a ring element is an n-long sequence of integers in [0, q)
+            if isinstance(el, (str, bytes)) or not hasattr(el, "__len__") \
+                    or len(el) != vkey.ring.n:
+                raise ValueError(f"wire {w}: expected {vkey.ring.n} "
+                                 "coefficients")
+            for c in el:
+                if isinstance(c, bool) or not isinstance(c, int) \
+                        or not (0 <= c < vkey.ring.q):
+                    raise ValueError(f"wire {w}: coefficient out of range")
         self.vk = vkey
+        self.wire_values = dict(wire_values)
+        self.io_coords = vkey._precompute_io_evals(self.wire_values)
+        # Instrumented helper counters.  The gate-replay-free property is
+        # checked against these numbers, not only against the code:
+        # `public_eval` counts the (wire, side, coordinate) selector
+        # evaluations the SESSION precomputed once for its statement,
+        # `decode` the Dsk calls and `identity` the ring coordinates the
+        # identity loop ran.  `gate` must stay zero: no gate equation is
+        # ever replayed.
+        self.calls = {"decode": 0, "identity": 0,
+                      "public_eval": (len(self.io_coords["L"])
+                                      * len(SIDES)
+                                      * len(vkey.circuit.public_wires)),
+                      "gate": 0}
 
     # -- proof schema ---------------------------------------------------------
     @staticmethod
-    def check_schema(proof, n_slots):
+    def check_schema(proof, n_slots, Q):
+        """Enforce the exact nine-field schema AND the encoding's
+        syntactic image condition (a in Z_Q^n, c1 in Z_Q).  Malformed
+        input raises ValueError explicitly rather than being skipped."""
         if not isinstance(proof, dict) or set(proof) != set(PROOF_FIELDS):
             raise ValueError("proof schema: expected exactly the nine "
                              "elements")
         for name in PROOF_FIELDS:
             el = proof[name]
             if not isinstance(el, tuple) and not isinstance(el, list):
-                raise ValueError(f"proof[{name}]: expected an encoded element")
+                raise ValueError(f"proof[{name}]: expected an encoded "
+                                 "element")
             if len(el) != n_slots:
-                raise ValueError(f"proof[{name}]: expected {n_slots} slots")
+                raise ValueError(f"proof[{name}]: expected {n_slots} "
+                                 "slots")
             for i, slot in enumerate(el):
-                if not isinstance(slot, tuple) or len(slot) != 2:
-                    raise ValueError(f"proof[{name}][{i}]: expected [a, c1]")
+                if not slot_valid(slot, n_slots, Q):
+                    raise ValueError(f"proof[{name}][{i}]: not a valid "
+                                     "encoding")
 
-    def verify(self, wire_values, proof):
-        """`wire_values` maps every public wire id to the ring element
-        the client retained (inputs) or received (outputs).  Returns
-        False when an equation fails; raises ValueError on a malformed
-        schema instead of silently accepting bad input."""
+    def verify(self, proof):
+        """Check the nine-element proof against the bound statement.
+
+        Returns True when every identity holds, False when an identity
+        fails, and raises ValueError on malformed input (bad schema, an
+        out-of-image encoding, a bad statement).  The three outcomes stay
+        distinct: a malformed proof is never reported as a plain
+        rejection, and a rejection never reaches the caller's decryption.
+        """
         vk = self.vk
         ring = vk.ring
         q = ring.q
-        circuit = vk.circuit
-        self.check_schema(proof, ring.n)
-        for w in circuit.public_wires:
-            if w not in wire_values:
-                raise ValueError(f"missing public wire {w}")
-        # the wire fixed to one must carry the ring's one element
-        if tuple(wire_values[0]) != tuple(
-                [1 % q] + [0] * (ring.n - 1)):
+        n = ring.n
+        self.calls["decode"] = 0
+        self.calls["identity"] = 0
+        self.check_schema(proof, n, vk.enc.p.Q)
+        # the fixed one wire must carry the ring's one element: the
+        # client sets it, the server cannot choose it
+        if tuple(self.wire_values[0]) != tuple([1 % q] + [0] * (n - 1)):
             return False
-        # decode every proof element slotwise (image check + Dsk)
+        # Decode with the designated verifier key.  A slot decodes to the
+        # element's CRT coordinate, so all later checks are ring
+        # arithmetic modulo q in the CRT presentation.
         dec = {}
         for name in PROOF_FIELDS:
-            vals = []
-            for slot in proof[name]:
-                if not vk.enc.is_valid_encoding(slot):
-                    return False
-                vals.append(vk.enc.decode(slot))
-            dec[name] = vals
-        # alpha consistency: an independent factor per element
+            dec[name] = [vk.enc.decode(slot) for slot in proof[name]]
+            self.calls["decode"] += n
+        # alpha consistency: one independent factor per element,
+        #   a_hat = alpha_v * a, b_hat = alpha_w * b,
+        #   c_hat = alpha_y * c, d_hat = alpha_h * d
         for name, alpha in (("A", vk.alpha_v), ("B", vk.alpha_w),
                             ("C", vk.alpha_y), ("D", vk.alpha_h)):
-            for i in range(ring.n):
+            for i in range(n):
                 if (dec[name + "_hat"][i] - alpha * dec[name][i]) % q:
                     return False
-        # beta span equation
-        for i in range(ring.n):
+        # beta span equation: f = beta * (a + b + c)
+        for i in range(n):
             span = sum(dec[nm][i] for nm in ("A", "B", "C")) % q
             if (dec["F"][i] - vk.beta * span) % q:
                 return False
-        # public contributions at tau, then the scaled quotient identity
-        #   (r_v V_io + a)(r_w W_io + b) - (r_y Y_io + c) = r_y d T(tau)
-        rv = [ring.eval_at(vk.r_v, c) for c in range(ring.n)]
-        rw = [ring.eval_at(vk.r_w, c) for c in range(ring.n)]
-        ry = [ring.eval_at(vk.r_y, c) for c in range(ring.n)]
-        # the public selector evaluations sum_{k in I} a_k sel_side_k(tau);
-        # a_k is the wire's CRT COORDINATE c (its evaluation at root c),
-        # not its raw coefficient at index c -- the selector table and
-        # the proof both live in the CRT presentation.
-        wcoords = {k: ring.crt_coords(wire_values[k])
-                   for k in circuit.public_wires}
-        contrib = {side: [sum(wcoords[k][c]
-                              * vk.interp.selector_eval(
-                                  side, k, c,
-                                  ring.eval_at(vk.tau, c))
-                              for k in circuit.public_wires) % q
-                          for c in range(ring.n)]
-                   for side in SIDES}
-        for c in range(ring.n):
-            lhs = ((rv[c] * contrib["L"][c] + dec["A"][c])
-                   * (rw[c] * contrib["R"][c] + dec["B"][c])
-                   - (ry[c] * contrib["O"][c] + dec["C"][c])) % q
-            rhs = (ry[c] * dec["D"][c] % q
-                   * vk.interp.target_at(c, ring.eval_at(vk.tau, c))) % q
+        # The scaled quotient identity in every ring coordinate:
+        #   (r_v * V_io + a) * (r_w * W_io + b) - (r_y * Y_io + c)
+        #       = r_y * d * T(tau)
+        # Only the aggregated proof expressions are multiplied here: no
+        # gate equation, no witness, no P/T division.
+        for c in range(n):
+            lhs = ((vk.r_v_coords[c] * self.io_coords["L"][c]
+                    + dec["A"][c])
+                   * (vk.r_w_coords[c] * self.io_coords["R"][c]
+                      + dec["B"][c])
+                   - (vk.r_y_coords[c] * self.io_coords["O"][c]
+                      + dec["C"][c])) % q
+            rhs = (vk.r_y_coords[c] * dec["D"][c] % q
+                   * vk.target_at_tau[c]) % q
+            self.calls["identity"] += 1
             if lhs != rhs:
                 return False
         return True

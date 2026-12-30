@@ -678,8 +678,9 @@ def demo_cardiac_output(sv=70, hr=72):
     """CO = SV * HR with a GENUINE Rinocchio proof of the encrypted
     multiplication (Stage A of the project plan): the untrusted server
     computes the raw BGV tensor product and proves it with the
-    ring-multiplication QRP (encoding_ring_mult.py); the client verifies
-    the proof BEFORE decrypting the verified three-component ciphertext.
+    ring-multiplication QRP (nine_wire_proof.py, nine_wire_stage_a.py);
+    the client verifies the proof BEFORE decrypting the verified
+    three-component ciphertext.
 
     Two-layer parameters (encoding_ring_mult.py has the full rationale):
       BGV / QRP ring: t = 2^16 (plaintext), q = QB = 72057594037928897
@@ -690,20 +691,28 @@ def demo_cardiac_output(sv=70, hr=72):
         28-bit QB makes the BGV layer inexact even though the SNARK
         layer alone would only need an exceptional set.
       Regev encoding: Q = 2^190 + 51.  The setup draws the blinding
-        scalar alpha < Q / (8 * K * q^2) with K = 128 covering the
-        prover's deepest blinded combination; this is the binding
-        constraint that forces Q ~ 2^190 at q ~ 2^56 (a 2^89 window
-        cannot hold alpha*K*q^2 for any alpha >= 1).
+        factors alpha_* , beta < Q / (2 * K * q^2 * (q*E + q)) with K
+        covering the prover's deepest blinded combination (the
+        window-safe bound in nine_wire_proof.NineWireSetup); this is
+        the binding constraint that forces Q ~ 2^190 at q ~ 2^56.
 
     The server holds NO secret of either layer: no BGV sk, no encoding
     sk, no secret evaluation point -- only the public ciphertexts and
     the CRS.  Stage B (proving the relinearized product) remains open;
     this demo verifies the raw tensor product, and the client decrypts
-    the verified three-component ciphertext directly."""
+    the verified three-component ciphertext directly.
+
+    Since Session 4 the proof is the NINE-element construction
+    (nine_wire_proof.py, spec Sec. 6): verification is statement-driven
+    -- the client opens a designated-verifier session on the ciphertexts
+    it retained plus the exact returned triple, and the nine identities
+    are checked without any gate replay or witness recovery."""
     from encoding_regev import RegevParams
-    from encoding_ring_mult import (CiphertextRing, RingMultSetup,
-                                    RingMultSplitSetup, SplitRingMultProver)
-    import ring_mult_keys
+    from encoding_ring_mult import CiphertextRing
+    from nine_wire_proof import NineWireProver
+    from nine_wire_stage_a import (open_stage_a_session, stage_a_setup,
+                                   stage_a_wires)
+    import nine_wire_keys
 
     t = 1 << 16
     qb = 72057594037928897            # prime, 1 (mod 64)
@@ -727,27 +736,33 @@ def demo_cardiac_output(sv=70, hr=72):
     # randomness (no fixed seed; secrets never logged).
     rng = pyrandom.Random(int.from_bytes(os.urandom(32), "big"))
     ring = CiphertextRing(qb, n, rng=rng)
-    params = RegevParams(q=qb, Q=Q, n=n, depth=2, sigma=1, lin_coeffs=qb)
-    setup = RingMultSetup(ring, params, rng)
-    split = RingMultSplitSetup(setup)
+    params = RegevParams(q=qb, Q=Q, n=n, depth=3, sigma=1, lin_coeffs=qb)
+    setup = stage_a_setup(ring, params, rng)
     # The server receives ONLY the serialized public package.
-    pub_text = ring_mult_keys.serialize_proving_key(split.public_key)
-    prover = SplitRingMultProver(
-        ring_mult_keys.parse_proving_key(pub_text, qb, n, Q))
-    verifier = split.private_key.verifier()
+    pub_text = nine_wire_keys.serialize_proving_key(setup.public_key())
+    prover = NineWireProver(
+        nine_wire_keys.parse_proving_key(pub_text, qb, n, Q))
+    vkey = setup.verification_key()
     print(f"  CRS: {len(setup.cols)} blinded columns over "
-          f"{setup.qrp.N_GATES} gate points (public package "
+          f"{setup.circuit.n_gates} gate points (public package "
           f"{len(pub_text)} bytes; secrets stay verifier-side)")
 
     # Server: keyless raw tensor product + genuine Rinocchio proof.
-    proof, d0, d1, d2 = prover.build_proof(c_sv, c_hr)
+    # The intermediate wire w = c_sv * c_hr' is the only witness.
+    d0 = ring.mul(c_sv[0], c_hr[0])
+    d1 = ring.add(ring.mul(c_sv[0], c_hr[1]), ring.mul(c_sv[1], c_hr[0]))
+    d2 = ring.mul(c_sv[1], c_hr[1])
+    wires = stage_a_wires(ring, c_sv, c_hr, (d0, d1, d2))
+    proof = prover.build_proof(wires, {8: ring.mul(c_sv[0], c_hr[1])})
     print(f"  server computes the raw tensor product "
           f"(d0, d1, d2) and a {len(proof)}-element Rinocchio proof "
           f"(no secret key)")
 
     # Client: verify FIRST, decrypt only the verified product (explicit
-    # branch -- works even with python -O).
-    ok = verifier.verify(c_sv, c_hr, d0, d1, d2, proof)
+    # branch -- works even with python -O).  The statement binds the
+    # client's retained ciphertexts and the EXACT returned triple.
+    session = open_stage_a_session(vkey, ring, c_sv, c_hr, (d0, d1, d2))
+    ok = session.verify(proof)
     if not ok:
         raise SystemExit("Rinocchio verification FAILED -- refusing "
                          "to decrypt")
