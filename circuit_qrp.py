@@ -49,6 +49,14 @@ from encoding_ring_mult import (CiphertextRing, poly_add, poly_mul,
                                 poly_scale)
 
 
+def _ONE(ring):
+    return (1,) + (0,) * (ring.n - 1)
+
+
+def _ZERO(ring):
+    return (0,) * ring.n
+
+
 class Circuit:
     """Generic arithmetic circuit over R with one-wire roles.
 
@@ -116,6 +124,18 @@ class Circuit:
         left[0] = ((left[0][0] + 1) % self.ring.q,) + left[0][1:] \
             if 0 in left else one
         self.constraints.append((name, left, {0: one}, {0: one}))
+
+    def add_zero_form(self, name, form):
+        """Compile the homogeneous equality form(a) = 0 into the
+        multiplication model as
+
+            form(a) * ONE = ZERO,
+
+        for constraints whose right-hand side is genuinely zero (e.g.
+        the bit condition b*(b-1) = 0, where the ONE wire must NOT
+        appear on the output side)."""
+        self.constraints.append((name, dict(form), {0: _ONE(self.ring)},
+                                 {0: _ZERO(self.ring)}))
 
     def gate_count(self):
         return len(self.constraints)

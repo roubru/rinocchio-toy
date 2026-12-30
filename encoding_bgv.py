@@ -113,6 +113,40 @@ import random
 import secrets as _secrets
 
 
+def _pmul(f, g, n, q):
+    """Negacyclic product in R_q = Z_q[X]/(X^n + 1) (module level, so
+    public static evaluators can reuse it without an instance)."""
+    out = [0] * n
+    for i, fi in enumerate(f):
+        if fi == 0:
+            continue
+        for j, gj in enumerate(g):
+            if gj == 0:
+                continue
+            k = i + j
+            v = fi * gj % q
+            # reduce X^n = -1 with the sign applied to the product
+            out[k if k < n else k - n] += v if k < n else -v
+    return tuple(x % q for x in out)
+
+
+def _decompose_coeffs(coeffs, n, q, base_bits=8):
+    """Unsigned little-endian base-2^base_bits digits of the canonical
+    residues coeffs[i] mod q in [0, q): digit vector list, slot k least
+    significant (k = 0), each digit in [0, 2^base_bits), padding slots
+    zero, sum_k 256^k * d_k == the residue exactly over Z."""
+    B, nd, _m, _cov = relin_layout(q, base_bits)
+    digs = [[0] * n for _ in range(nd)]
+    for i in range(n):
+        v = _center(coeffs[i], q) % q          # in [0, q)
+        k = 0
+        while v != 0:
+            digs[k][i] = v % B
+            v //= B
+            k += 1
+    return digs
+
+
 class BGVParams:
     """BGV parameters in the asymmetric two-component form.
 
@@ -151,6 +185,25 @@ def _center(v, q):
     return v - q if v >= (q + 1) // 2 else v
 
 
+def relin_layout(q, base_bits=8):
+    """Canonical digit-slot layout shared by setup, evaluation and tests.
+
+    Returns (base, nd, m, covered): `base` = 2^base_bits, `nd` = number
+    of slots (baseline expression (q-1).bit_length()//base_bits + 1, so
+    Demo 3 with q ~ 2^56 and base 256 gets nd = 8), `m` =
+    (q-1).bit_length() = 57 for Demo 3, and `covered` = nd*base_bits --
+    the number of coefficient bits the slots cover.  For Demo 3 the
+    canonical residue v in [0, q) needs m = 57 bits, i.e. seven full
+    bytes plus a one-bit top digit; `covered` can exceed `m`, the
+    leading slots then carry zero.  Callers must keep those padding
+    slots zero (the Stage B circuit constrains them)."""
+    base_bits = int(base_bits)
+    assert base_bits > 0
+    m = (q - 1).bit_length()
+    nd = m // base_bits + 1
+    return 1 << base_bits, nd, m, nd * base_bits
+
+
 class BGVEncryption:
     """Asymmetric two-component BGV over R_q = Z_q[X]/(X^n + 1).
 
@@ -168,19 +221,7 @@ class BGVEncryption:
 
     # -- negacyclic polynomial multiplication over Z_q --------------------
     def _pmul(self, f, g):
-        n, q = self.p.n, self.p.q
-        out = [0] * n
-        for i, fi in enumerate(f):
-            if fi == 0:
-                continue
-            for j, gj in enumerate(g):
-                if gj == 0:
-                    continue
-                k = i + j
-                v = fi * gj % q
-                # reduce X^n = -1 with the sign applied to the product
-                out[k if k < n else k - n] += v if k < n else -v
-        return tuple(x % q for x in out)
+        return _pmul(f, g, self.p.n, self.p.q)
 
     # -- KeyGen: s <-$ U {0,1}[X], a <-$ U R_q, e <-$ chi,
     #            pk = (a*s + t*e, -a) -------------------------------------
@@ -219,10 +260,8 @@ class BGVEncryption:
     def relin_key(self, base_bits=8):
         n, q, t = self.p.n, self.p.q, self.p.t
         assert n < t, "s^2 coefficients (<= n) must be valid plaintexts"
-        B = 1 << base_bits
-        # digits must cover every centered coefficient: |v| < q/2 < B^nd
-        nd = (q - 1).bit_length() // base_bits + 1
-        s2 = self._secret_square()
+        B, nd, _m, _cov = relin_layout(q, base_bits)
+        s2 = self._secret_square()          # SECRET SIDE: keygen only
         evk = []
         pw = 1
         for _ in range(nd):
@@ -238,74 +277,74 @@ class BGVEncryption:
         self._relin_base_bits = base_bits
         return self._evk
 
-    # -- base-B decomposition of centered coefficients into digit polys ---
-    # Returns digit polynomials d_k with coeffs = sum_k B^k * d_k over the
-    # integers (d_k coefficients in [0, B)), covering every centered
-    # coefficient |v| < q/2 (the +1 slot is slack).
+    # -- base-B decomposition of coefficients into digit polys --------------
+    # Thin wrapper over the module-level _decompose_coeffs (unsigned
+    # little-endian digits of the canonical residue, layout from the
+    # shared relin_layout); kept for backwards compatibility.
     def _decompose(self, coeffs):
-        n, q = self.p.n, self.p.q
-        base_bits = self._relin_base_bits
-        B = 1 << base_bits
-        nd = (q - 1).bit_length() // base_bits + 1
-        digs = [[0] * n for _ in range(nd)]
-        for i in range(n):
-            v = _center(coeffs[i], q) % q          # in [0, q)
-            k = 0
-            while v != 0:
-                digs[k][i] = v % B
-                v //= B
-                k += 1
-        return digs
+        return _decompose_coeffs(coeffs, self.p.n, self.p.q,
+                                 self._relin_base_bits)
 
     # -- Eval: ciphertext*ciphertext (one multiplicative level) ------------
-    def multiply(self, ct1, ct2):
-        """Enc(m1*m2) from Enc(m1), Enc(m2): negacyclic tensor product
-        followed by key switching (relinearization) back to two
-        components.  Uses the PUBLIC relinearization key from
-        relin_key(); no secret key is needed, so a server holding only
-        (pk, evk) can multiply."""
-        assert self._evk is not None, "call relin_key() before multiply"
-        q = self.p.q
+    # The tensor and switch run through PUBLIC evaluations that accept
+    # only the parameters and the public evaluation key `evk`; the
+    # secret square stays in keygen (relin_key) and nothing here touches
+    # self.sk, so a server holding only (pk, evk) can multiply.
+    @staticmethod
+    def tensor_product(ct1, ct2, n, q):
+        """Raw 3-component negacyclic tensor product (d0, d1, d2):
+        d0 = c0*c0', d1 = c0*c1' + c1*c0', d2 = c1*c1'.  Public."""
         c0_1, c1_1 = ct1
         c0_2, c1_2 = ct2
-        d0 = self._pmul(c0_1, c0_2)
-        d1 = tuple((x + y) % q for x, y in zip(self._pmul(c0_1, c1_2),
-                                               self._pmul(c1_1, c0_2)))
-        d2 = self._pmul(c1_1, c1_2)
-        return self._relin_switch(d0, d1, d2)
+        d0 = _pmul(c0_1, c0_2, n, q)
+        d1 = tuple((x + y) % q for x, y in zip(_pmul(c0_1, c1_2, n, q),
+                                               _pmul(c1_1, c0_2, n, q)))
+        d2 = _pmul(c1_1, c1_2, n, q)
+        return d0, d1, d2
 
-    def _relin_switch(self, d0, d1, d2):
-        """Fold d2 into (d0, d1) with the public switch key.
-
-        Slot k of evk is (A_k, B_k) with B_k = A_k*s + t*E_k + s^2*B^k.
-        The digits d2_k of d2 satisfy d2 = sum_k B^k*d2_k, so adding the
-        polynomial products
+    @staticmethod
+    def relin_switch(d0, d1, d2, evk, n, q, base_bits=8):
+        """Public key-switching fold of d2 into (d0, d1) under the
+        PUBLIC evaluation key evk (slot k is (A_k, B_k) with
+        B_k = A_k*s + t*E_k + s^2*B^k, the weight B^k baked in once).
+        The digits d2_k are the unsigned little-endian base-B digits of
+        the canonical residues; adding the polynomial products
 
             c0 += sum_k d2_k*B_k,    c1 -= sum_k d2_k*A_k
 
         makes decryption see, on top of the tensor decryption,
 
             sum_k d2_k*(A_k*s + t*E_k + s^2*B^k) - sum_k d2_k*A_k*s
-          = sum_k d2_k*(t*E_k) + s^2 * sum_k B^k*d2_k
+          = small key-switch noise + s^2 * sum_k B^k*d2_k
           = small key-switch noise + d2*s^2,
 
-        and d2*s^2 is exactly the fold that turns the 3-component tensor
-        into a 2-component encryption of the product."""
-        n, q = self.p.n, self.p.q
+        the fold that turns the 3-component tensor into a 2-component
+        encryption of the product.  Public: takes no secret input."""
+        _B, nd, _m, _cov = relin_layout(q, base_bits)
+        digs = _decompose_coeffs(d2, n, q, base_bits)
         c0 = list(d0)
         c1 = list(d1)
-        evk = self._evk
-        digs = self._decompose(d2)
-        for k, (a_k, b_k) in enumerate(evk):
+        for k, (a_k, b_k) in enumerate(evk[:nd]):
             d_k = [digs[k][i] for i in range(n)]
             if not any(d_k):
                 continue
-            pb = self._pmul(d_k, b_k)
-            pa = self._pmul(d_k, a_k)
+            pb = _pmul(d_k, b_k, n, q)
+            pa = _pmul(d_k, a_k, n, q)
             for i in range(n):
                 c0[i] = (c0[i] + pb[i]) % q
                 c1[i] = (c1[i] - pa[i]) % q
         return (tuple(x % q for x in c0), tuple(x % q for x in c1))
+
+    def multiply(self, ct1, ct2):
+        """Enc(m1*m2) from Enc(m1), Enc(m2): negacyclic tensor product
+        followed by key switching (relinearization) back to two
+        components, through the same public routines the Stage B proof
+        exercises."""
+        assert self._evk is not None, "call relin_key() before multiply"
+        n, q = self.p.n, self.p.q
+        d0, d1, d2 = self.tensor_product(ct1, ct2, n, q)
+        return self.relin_switch(d0, d1, d2, self._evk, n, q,
+                                 self._relin_base_bits)
 
     # -- message normalization ---------------------------------------------
     def _as_message(self, m):
