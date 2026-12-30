@@ -125,18 +125,6 @@ class Circuit:
             if 0 in left else one
         self.constraints.append((name, left, {0: one}, {0: one}))
 
-    def add_zero_form(self, name, form):
-        """Compile the homogeneous equality form(a) = 0 into the
-        multiplication model as
-
-            form(a) * ONE = ZERO,
-
-        for constraints whose right-hand side is genuinely zero (e.g.
-        the bit condition b*(b-1) = 0, where the ONE wire must NOT
-        appear on the output side)."""
-        self.constraints.append((name, dict(form), {0: _ONE(self.ring)},
-                                 {0: _ZERO(self.ring)}))
-
     def gate_count(self):
         return len(self.constraints)
 
@@ -152,7 +140,7 @@ class Circuit:
         for name, l, r, o in self.constraints:
             h.update(name.encode())
             for form in (l, r, o):
-                for k in sorted(form):
+                for k, c in sorted(form.items()):
                     h.update(f"{k}:{bytes(str(c).encode())}".encode())
         return h.hexdigest()[:16]
 

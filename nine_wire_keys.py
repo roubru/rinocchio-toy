@@ -43,6 +43,8 @@ _VERIFICATION_MAGIC = "rinocchio-nine-wire-verification"
 __all__ = [
     "NINE_WIRE_PROVING_FORMAT_VERSION",
     "NINE_WIRE_VERIFICATION_FORMAT_VERSION",
+    "circuit_identity",
+    "parse_circuit_identity",
     "serialize_proving_key",
     "parse_proving_key",
     "serialize_verification_key",
@@ -70,12 +72,20 @@ def _check_int_list(x, n, lo, hi, what):
         _check_int(v, lo, hi, f"{what}[{i}]")
 
 
-def _check_exact_keys(d, allowed, what):
+def _check_exact_keys(d, allowed, what, require_all=False):
+    """Schema allowlist check.  `require_all` also rejects a MISSING
+    field (a partial package is as unusable as an unexpected one);
+    without it only unexpected keys are refused, which is the behaviour
+    the existing packages rely on."""
     if not isinstance(d, dict):
         raise ValueError(f"{what}: expected a JSON object")
     unexpected = set(d) - allowed
     if unexpected:
         raise ValueError(f"{what}: unexpected keys {sorted(unexpected)}")
+    if require_all:
+        missing = allowed - set(d)
+        if missing:
+            raise ValueError(f"{what}: missing keys {sorted(missing)}")
 
 
 def _check_params(d, magic, version, q, n, Q):
@@ -120,8 +130,55 @@ def _check_wire_index_list(x, n_wires, what):
 # Circuit (de)serialization
 # ---------------------------------------------------------------------------
 
+def _canonical_circuit_desc(circuit):
+    """Canonical description used for the circuit identifier: wire ids,
+    public wire split, gate forms with coefficients reduced to the least
+    nonnegative residue (the serializer stores them unreduced, and a
+    negative coefficient must not produce a different identifier from
+    its congruent positive form)."""
+    desc = _serialize_circuit(circuit)
+    q = circuit._ring.q
+    gates = []
+    for gate in desc["gates"]:
+        gates.append([sorted((w, c % q) for w, c in side)
+                      for side in gate])
+    desc["gates"] = gates
+    return desc
+
+
+def circuit_identity(circuit):
+    """Content identifier of a circuit description: a stable
+    fingerprint of its name, wire names, public wire split, gate forms
+    and gate points.  IDENTIFICATION ONLY -- the client compares it
+    against its own trusted circuit; a match never substitutes for the
+    trust decision and the client still decides what to accept."""
+    import hashlib
+    h = hashlib.sha256()
+    desc = _canonical_circuit_desc(circuit)
+    for key in ("name", "wire_names", "public_inputs", "public_outputs",
+                "gates"):
+        h.update(key.encode())
+        h.update(json.dumps(desc[key], sort_keys=True).encode())
+    h.update(b"\x00")
+    # gate points belong to the compiled circuit: a package proved
+    # against different interpolation points is a different circuit
+    # instance and must not answer for the same identifier
+    h.update(json.dumps([list(row) for row in circuit.gate_points],
+                        sort_keys=True).encode())
+    return h.hexdigest()[:16]
+
+
+def parse_circuit_identity(text) -> str:
+    """The declared circuit identifier of a serialized package, with the
+    schema and parameter checks applied.  The client compares it to the
+    identifier of its OWN circuit (identification only)."""
+    return str(json.loads(text).get("circuit_id"))
+
+
 def _serialize_circuit(circuit):
-    gates = [[list(gate[idx].terms.items()) for idx in (0, 1, 2)]
+    # terms are emitted sorted by wire id so the JSON is canonical and
+    # the circuit identifier is stable across processes
+    gates = [[sorted(gate[idx].terms.items()) for idx in (0, 1, 2)]
              for gate in circuit.gates]
     return {
         "name": circuit.name,
@@ -136,7 +193,8 @@ def _parse_circuit(d, q, n, gate_points):
     """Rebuild a Circuit from its data-only description; the caller
     supplies the ring (needed for the selector tables)."""
     _check_exact_keys(d, {"name", "wire_names", "public_inputs",
-                          "public_outputs", "gates"}, "circuit")
+                          "public_outputs", "gates"}, "circuit",
+                      require_all=True)
     if not isinstance(d["name"], str):
         raise ValueError("circuit.name: expected a string")
     names = d["wire_names"]
@@ -215,11 +273,16 @@ def _parse_selectors(sel, n_wires, n_gates, q):
 def _rebuild_circuit_package(d, q, n, check_selectors):
     """Shared circuit + gate-point rebuild for both key packages.  When
     `check_selectors` is set, the serialized selector tables must match
-    the tables derived from the rebuilt circuit's gates."""
+    the tables derived from the rebuilt circuit's gates.  A declared
+    `circuit_id` must also match the rebuilt description: the identifier
+    is bound to the exact circuit the package proves."""
     n_wires = len(d["circuit"]["wire_names"])
     n_gates = len(d["circuit"]["gates"])
     gp = _parse_gate_points(d["gate_points"], n_gates, n, q)
     circuit = _parse_circuit(d["circuit"], q, n, gp)
+    if "circuit_id" in d and d["circuit_id"] != circuit_identity(circuit):
+        raise ValueError("circuit_id does not match the serialized "
+                         "circuit")
     if check_selectors:
         sel = _parse_selectors(d["selectors"], n_wires, n_gates, q)
         for side in SIDES:
@@ -249,6 +312,7 @@ def serialize_proving_key(pk) -> str:
         "roots": list(pk.roots),
         "gate_points": [list(row) for row in pk.gate_points],
         "circuit": _serialize_circuit(pk.circuit),
+        "circuit_id": circuit_identity(pk.circuit),
         "selectors": {
             side: {str(k): list(pk.circuit.sel[side][k])
                    for k in range(pk.circuit.n_wires)}
@@ -259,17 +323,26 @@ def serialize_proving_key(pk) -> str:
     return json.dumps(d, sort_keys=True)
 
 
-def parse_proving_key(text, q, n, Q):
+def parse_proving_key(text, q, n, Q, expected_id=None):
     """Validate and rebuild a NineWirePublicKey from serialized JSON.
     Rejects unknown keys, wrong shapes, non-int values and out-of-range
     coefficients; the rebuilt circuit's selector tables must match the
-    serialized ones."""
+    serialized ones.  `expected_id`, when given, must equal the
+    declared circuit identifier (circuit-identifier validation; a
+    mismatch is refused before any proof work)."""
     d = json.loads(text)
     _check_exact_keys(
         d, {"magic", "version", "q", "n", "Q", "roots", "gate_points",
-            "circuit", "selectors", "cols"}, "proving package")
+            "circuit", "circuit_id", "selectors", "cols"},
+        "proving package", require_all=True)
     _check_params(d, _PROVING_MAGIC, NINE_WIRE_PROVING_FORMAT_VERSION,
                   q, n, Q)
+    if not isinstance(d["circuit_id"], str):
+        raise ValueError("circuit_id: expected a string identifier")
+    if expected_id is not None and d["circuit_id"] != str(expected_id):
+        raise ValueError("public package is for a different circuit "
+                         f"(declared {d['circuit_id']}, expected "
+                         f"{expected_id})")
     _check_int_list(d["roots"], n, 0, q - 1, "roots")
     if len(set(d["roots"])) != n:
         raise ValueError("roots: not distinct")
@@ -313,6 +386,7 @@ def serialize_verification_key(vk) -> str:
         "alpha_h": vk.alpha_h,
         "beta": vk.beta,
         "circuit": _serialize_circuit(vk.circuit),
+        "circuit_id": circuit_identity(vk.circuit),
         "gate_points": [list(row) for row in vk.circuit.gate_points],
     }
     return json.dumps(d, sort_keys=True)
@@ -326,7 +400,8 @@ def parse_verification_key(text, q, n, Q):
     _check_exact_keys(
         d, {"magic", "version", "q", "n", "Q", "enc_sk", "tau", "r_v",
             "r_w", "r_y", "alpha_v", "alpha_w", "alpha_y", "alpha_h",
-            "beta", "circuit", "gate_points"}, "verification package")
+            "beta", "circuit", "circuit_id", "gate_points"},
+        "verification package", require_all=True)
     _check_params(d, _VERIFICATION_MAGIC,
                   NINE_WIRE_VERIFICATION_FORMAT_VERSION, q, n, Q)
     for name in ("enc_sk", "tau", "r_v", "r_w", "r_y"):
@@ -350,10 +425,16 @@ def parse_verification_key(text, q, n, Q):
 # ---------------------------------------------------------------------------
 
 def prove_with_public_package(serialized, q, n, Q, wire_values,
-                              witness=None) -> dict:
+                              witness=None, expected_id=None) -> dict:
     """The acceptance entry point: parse ONLY the serialized public
     package and build the nine-element proof.  `wire_values` /
-    `witness` map wire ids to ring elements (coefficient tuples)."""
+    `witness` map wire ids to ring elements (coefficient tuples).
+    `expected_id`, when given, must equal the circuit identifier the
+    package declares (identification only -- the client still decides
+    what to accept)."""
+    if expected_id is not None and \
+            parse_circuit_identity(serialized) != str(expected_id):
+        raise ValueError("public package is for a different circuit")
     pk = parse_proving_key(serialized, q, n, Q)
     return NineWireProver(pk).build_proof(wire_values, witness)
 
@@ -368,8 +449,13 @@ def serialize_proof(proof) -> dict:
 
 def parse_proof(obj, q, n, Q):
     """Strict rebuild of a proof dict for the verifier: exactly the
-    nine fields, n slots of [a, c1] with ints in [0, Q)."""
-    _check_exact_keys(obj, set(PROOF_FIELDS), "proof")
+    nine fields, n slots of [a, c1] with ints in [0, Q).  Malformed
+    shapes (missing, unexpected or malformed fields) are all refused
+    with ValueError, never a raw KeyError."""
+    # structural validation BEFORE any field access, so a missing
+    # field is a controlled ValueError, not a KeyError from the
+    # comprehension below
+    _check_exact_keys(obj, set(PROOF_FIELDS), "proof", require_all=True)
     return {name: _parse_slots(obj[name], n, n, Q, f"proof[{name}]")
             for name in PROOF_FIELDS}
 
