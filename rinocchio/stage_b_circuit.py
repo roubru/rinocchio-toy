@@ -75,8 +75,8 @@ the server does NOT send only a pair plus nine encodings.  This bridge
 is a toy-specific design choice.
 """
 
-from circuit_qrp import Circuit
-from digit_bridge_circuit import _neg_one, _one, _scalar, _zero
+from rinocchio.circuit_qrp import Circuit
+from rinocchio.digit_bridge_circuit import _neg_one, _one, _scalar, _zero
 
 # Wire layout (m = 57 for the Demo 3 modulus; wire 0 stays the ONE):
 #   0        ONE (fixed public input)
@@ -393,7 +393,7 @@ def to_nine_wire_circuit(ring, gates, m=57):
     one, all inputs public, only the returned pair (u0, u1) a public
     output.  The auxiliary digit vectors and their views stay PUBLIC
     INPUTS (auxiliary public data); every other wire is intermediate."""
-    from nine_wire_circuit import Circuit as NW9Circuit, LinearForm
+    from rinocchio.nine_wire_circuit import Circuit as NW9Circuit, LinearForm
     ix = wire_index_lists(m)
     pub_in = [0] + ix["inputs"] + ix["z"] + ix["D"] + ix["P"]
     gates9 = [(LinearForm(dict(l)), LinearForm(dict(r)),
@@ -442,7 +442,7 @@ class StageBServer:
     """
 
     def __init__(self, proving_key, ring, ct, ctp, evk):
-        from nine_wire_proof import NineWireProver
+        from rinocchio.nine_wire_proof import NineWireProver
         self.pk = proving_key
         self.ring = ring
         self.ct = tuple(tuple(x) for x in ct)
@@ -462,8 +462,8 @@ class StageBServer:
         recurrence over the NATIVE d2 coefficients (the same scalar
         path encoding_bgv uses), the digit x key products with the
         NATIVE D_k and the returned pair.  PUBLIC routines only."""
-        from encoding_bgv import BGVEncryption, _decompose_coeffs
-        from digit_bridge_circuit import digit_views
+        from rinocchio.encoding_bgv import BGVEncryption, _decompose_coeffs
+        from rinocchio.digit_bridge_circuit import digit_views
         ring, q, n = self.ring, self.ring.q, self.ring.n
         d0, d1, d2 = BGVEncryption.tensor_product(
             self.ct, self.ctp, n, q)
@@ -562,7 +562,7 @@ def open_stage_b_session(vkey, ring, ct, ctp, evk, u, z):
     (both views derived by the canonical builder).  Returns a
     NineWireSession; call .verify(proof).  No switch replay, no d2
     reconstruction, no digit division."""
-    from digit_bridge_circuit import digit_views
+    from rinocchio.digit_bridge_circuit import digit_views
     st = {W_ONE: _one(ring)}
     for wid, el in zip((W_C0, W_C1, W_C0P, W_C1P), (*ct, *ctp)):
         st[wid] = tuple(el)

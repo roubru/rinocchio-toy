@@ -248,7 +248,7 @@ class RegevEncoding:
         return expected_m is None or m == expected_m % self.p.q
 
     # ---------------------------------------------------------------------------
-    # Extended interface used by rinocchio_faithful.py.  Additive only: the
+    # Extended interface used by demos/rinocchio_faithful.py.  Additive only: the
     # methods above keep their exact signatures and behaviour.
 
     def is_valid_encoding(self, C):

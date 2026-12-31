@@ -8,6 +8,13 @@ below are one fresh run of the current command on the environment
 below, taken at commit `c2dd37c` (2026-12-31). Reproduce with:
 
 ```bash
+.venv/bin/python -m benchmarks.benchmark_stages --reps 5 --diagnostics
+```
+
+A root launcher keeps the old command line working with identical
+arguments and output format:
+
+```
 .venv/bin/python benchmark_stages.py --reps 5 --diagnostics
 ```
 
@@ -170,5 +177,5 @@ public, 134 intermediate), T-degree 146, H-degree bound 144, observed
 The benchmark's orchestration itself (timer closure, all-n validation,
 shared inputs, pair identity, diagnostic byte difference) is covered by
 regression tests in
-[../test_stage_b_integration.py](../test_stage_b_integration.py) using
+[../test_stage_b_integration.py](../tests/test_stage_b_integration.py) using
 fake clocks and stub servers — no elapsed-time thresholds.

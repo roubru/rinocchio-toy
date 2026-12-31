@@ -9,9 +9,9 @@ import random
 
 import pytest
 
-from circuit_qrp import (Circuit, GenericQRP, poly_divmod,
+from rinocchio.circuit_qrp import (Circuit, GenericQRP, poly_divmod,
                          stage_a_tensor_circuit)
-from encoding_ring_mult import CiphertextRing
+from rinocchio.encoding_ring_mult import CiphertextRing
 
 N = 32
 SEED = 20261229
@@ -40,7 +40,7 @@ def ring():
     # small prime with q = 1 (mod 64) so Y^32 + 1 splits fully over F_q
     q = 449
     assert q % 64 == 1
-    from encoding_ring_mult import is_prime
+    from rinocchio.encoding_ring_mult import is_prime
     assert is_prime(q)
     return CiphertextRing(q, N, rng=random.Random(SEED))
 

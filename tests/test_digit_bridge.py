@@ -5,16 +5,16 @@ assignments must satisfy every gate, single-lane and malformed
 assignments must fail, and the MSB-first comparator must agree with
 ordinary integer comparison at the Demo 3 modulus.
 
-Run with:  .venv/bin/python -m pytest test_digit_bridge.py -v
+Run with:  .venv/bin/python -m pytest tests/test_digit_bridge.py -v
 """
 import random
 
 import pytest
 
-from circuit_qrp import Circuit, GenericQRP
-from encoding_ring_mult import CiphertextRing
-from encoding_bgv import _decompose_coeffs
-from digit_bridge_circuit import (build_b2_circuit, digit_views,
+from rinocchio.circuit_qrp import Circuit, GenericQRP
+from rinocchio.encoding_ring_mult import CiphertextRing
+from rinocchio.encoding_bgv import _decompose_coeffs
+from rinocchio.digit_bridge_circuit import (build_b2_circuit, digit_views,
                                   bits_witness)
 
 # Demo 3 parameters (rinocchio_faithful.demo_cardiac_output).

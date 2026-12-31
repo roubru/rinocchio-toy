@@ -59,8 +59,8 @@ Notation (spec Sec. 6)
 
 import random
 
-from encoding_regev import LinearEvaluator, RegevParams, RegevEncoding
-from encoding_ring_mult import (CiphertextRing, poly_add, poly_mul,
+from rinocchio.encoding_regev import LinearEvaluator, RegevParams, RegevEncoding
+from rinocchio.encoding_ring_mult import (CiphertextRing, poly_add, poly_mul,
                                 poly_scale)
 
 # The nine proof element names, in the fixed field order used by the

@@ -6,14 +6,14 @@ These tests check the exact-integer unsigned little-endian digit
 convention at the Demo 3 parameters (n = 32, t = 2^16, q = 2^56 + 961,
 base 256) with a fixed randomized key.
 
-Run with:  .venv/bin/python -m pytest test_bgv_switch.py -v
+Run with:  .venv/bin/python -m pytest tests/test_bgv_switch.py -v
 """
 
 import random
 
 import pytest
 
-from encoding_bgv import (BGVParams, BGVEncryption, relin_layout,
+from rinocchio.encoding_bgv import (BGVParams, BGVEncryption, relin_layout,
                               _decompose_coeffs)
 
 # Demo 3 parameters (rinocchio_faithful.demo_cardiac_output).

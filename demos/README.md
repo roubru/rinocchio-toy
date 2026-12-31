@@ -3,15 +3,19 @@
 [← Root README](../README.md) · [← Docs index](../docs/README.md)
 
 All four demos live in one script,
-[../rinocchio_faithful.py](../rinocchio_faithful.py). Demos 2–4 are
+[rinocchio_faithful.py](../demos/rinocchio_faithful.py) (canonical
+module path `demos.rinocchio_faithful`). Demos 2–4 are
 pure Python; only Demo 1 needs Sage (its circuit ring `GR(2⁸,2)` uses
 Sage polynomial rings).
 
 ```bash
 # Demo 1 + 2 + 3 + 4 (requires Sage for Demo 1)
-python3 rinocchio_faithful.py
+python3 -m demos.rinocchio_faithful
 
 # Demos 2-4 only; Demo 1 reported UNEXECUTED, still exits 0
+python3 -m demos.rinocchio_faithful --no-fig2
+
+# the root launchers forward to the same modules:
 python3 rinocchio_faithful.py --no-fig2
 ```
 
@@ -69,15 +73,15 @@ noise: max|coef| = ... << q/2 = 36028797018964448
 Parameters: `t = 2¹⁶`, `q = 72057594037928897` (57-bit prime,
 `≡ 1 mod 64`), `n = 32`, `Q = 2¹⁹⁰ + 51`, `depth = 3`, `σ = 1`.
 Tamper rejection and random-pair coverage for this path live in
-[../test_ring_mult.py](../test_ring_mult.py),
-[../test_nine_wire.py](../test_nine_wire.py) and
-[../smoke_nine_wire.py](../smoke_nine_wire.py) — see
+[../tests/test_ring_mult.py](../tests/test_ring_mult.py),
+[../tests/test_nine_wire.py](../tests/test_nine_wire.py) and
+[smoke_nine_wire.py](../demos/smoke_nine_wire.py) — see
 [tests/README.md](../tests/README.md).
 
 **Stage B is not exercised by Demo 3.** The relinearized-product path
 is covered by its own tests
-([../test_stage_b.py](../test_stage_b.py),
-[../test_stage_b_integration.py](../test_stage_b_integration.py)) and
+([../tests/test_stage_b.py](../tests/test_stage_b.py),
+[../tests/test_stage_b_integration.py](../tests/test_stage_b_integration.py)) and
 the [benchmark](../benchmarks/README.md).
 
 ## Demo 4 — the two-layer VC protocol (paper Sec. 7)
@@ -116,4 +120,4 @@ explicit `if not ok: raise SystemExit`, but the final demo assertions
 (e.g. `CO == expected`) are `assert`-based and are stripped under
 `-O`; the demos are therefore not claimed to be `-O`-safe end to end.
 The Stage B acceptance path is `-O`-safe by design
-([../stage_b_client.py](../stage_b_client.py)).
+([../stage_b_client.py](../rinocchio/stage_b_client.py)).

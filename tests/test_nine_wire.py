@@ -1,5 +1,5 @@
 """Acceptance tests for the Session-3 nine-element Rinocchio proof
-(nine_wire_proof.py / nine_wire_circuit.py / nine_wire_keys.py): the
+(rinocchio/nine_wire_proof.py / nine_wire_circuit.py / nine_wire_keys.py): the
 revised paper's Sec. 5.1 / Fig. 1 construction over the generic circuit
 representation (spec Rinocchio-Stage-A5-and-B.md Sec. 6).
 
@@ -24,12 +24,12 @@ from types import SimpleNamespace
 
 import pytest
 
-import nine_wire_keys as nwk
-from encoding_regev import RegevParams
-from encoding_ring_mult import CiphertextRing, find_qb, poly_mul
-from nine_wire_circuit import (Circuit, LinearForm, stage_a_circuit,
+import rinocchio.nine_wire_keys as nwk
+from rinocchio.encoding_regev import RegevParams
+from rinocchio.encoding_ring_mult import CiphertextRing, find_qb, poly_mul
+from rinocchio.nine_wire_circuit import (Circuit, LinearForm, stage_a_circuit,
                                three_side_circuit)
-from nine_wire_proof import (PROOF_FIELDS, NineWireProver, NineWireSetup,
+from rinocchio.nine_wire_proof import (PROOF_FIELDS, NineWireProver, NineWireSetup,
                              NineWireSession)
 
 Q4 = find_qb(n=4, bits=20)          # 1048601: ring modulus, q = 1 (mod 8)
@@ -301,7 +301,7 @@ def test_public_package_excludes_secrets(stack):
 
 _PROVER_SCRIPT = textwrap.dedent("""
     import json, sys
-    import nine_wire_keys as nwk
+    import rinocchio.nine_wire_keys as nwk
     payload = json.loads(sys.stdin.read())
     wv = {int(k): tuple(v) for k, v in payload["wire_values"].items()}
     wit = {int(k): tuple(v) for k, v in payload["witness"].items()}
@@ -323,7 +323,9 @@ def test_prover_runs_in_fresh_interpreter(stack, tmp_path):
         "witness": {str(k): list(v) for k, v in stack.wit.items()},
     })
     env = dict(os.environ)
-    env["PYTHONPATH"] = os.path.dirname(os.path.abspath(__file__))
+    # repo root: the child imports the rinocchio/benchmarks packages
+    env["PYTHONPATH"] = os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))
     proc = subprocess.run(
         [sys.executable, "-c", _PROVER_SCRIPT], input=payload,
         capture_output=True, text=True, cwd=tmp_path, env=env, timeout=300)
@@ -583,7 +585,7 @@ def test_verifier_has_no_inlined_product_loop():
     import ast
     import inspect
 
-    import nine_wire_proof
+    from rinocchio import nine_wire_proof
 
     tree = ast.parse(inspect.getsource(nine_wire_proof))
     cls = next(n for n in ast.walk(tree)

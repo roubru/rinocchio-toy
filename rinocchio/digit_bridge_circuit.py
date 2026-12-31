@@ -52,7 +52,7 @@ compiler's add_linear with coefficient-only forms), costing exactly
 one multiplication per equality.
 """
 
-from circuit_qrp import Circuit
+from rinocchio.circuit_qrp import Circuit
 
 
 def _one(ring):

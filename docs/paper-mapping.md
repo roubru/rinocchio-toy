@@ -14,31 +14,31 @@ below.
 
 | Paper (per supplied PDF) | What it defines | Where it lives |
 |---|---|---|
-| Sec. 3, Def. 1–2 | QRP / polynomial-commitment machinery | [../encoding_ring_mult.py](../encoding_ring_mult.py): `RingMultQRP` (interpolation points, target polynomial, gate set) |
-| Sec. 5.1, Fig. 2 | The nine-element SNARK verification equations | [../rinocchio_faithful.py](../rinocchio_faithful.py): prover/verifier for the 7-wire Demo 1; [../nine_wire_proof.py](../nine_wire_proof.py): `NineWireProver.build_proof` / `NineWireSession.verify` for the Stage-A ciphertext-multiplication statement |
-| Sec. 7.2 | Regev-style encoding `Gen`/`E_sk`/`D_sk`/`Eval`, linear-only | [../encoding_regev.py](../encoding_regev.py): `RegevParams`, `RegevEncoding`, `LinearEvaluator` |
-| Sec. 7.2 noise budget | encoding correctness window | [../encoding_regev.py](../encoding_regev.py): the `RegevParams` bound `depth·((q−1)+(q−1)·lin_coeffs)·n·q·σ < Q/4` |
-| Sec. 7.3 | Two-layer architecture; ring match `q_enc = q_bgv`; multiplication via the ciphertext-component ring | Demo 4 (word-level match); Demo 3 / [../encoding_ring_mult.py](../encoding_ring_mult.py): `CiphertextRing` with `q` as both BGV ciphertext and QRP ring modulus |
-| Sec. 7.3 + App. D | QRP for ciphertext multiplication (tensor-product gates) | [../encoding_ring_mult.py](../encoding_ring_mult.py): `RingMultQRP`; [../nine_wire_proof.py](../nine_wire_proof.py) + [../nine_wire_stage_a.py](../nine_wire_stage_a.py): setup CRS (`alpha`/`beta`), gate construction, per-coordinate identity + scaled-quotient checks |
+| Sec. 3, Def. 1–2 | QRP / polynomial-commitment machinery | [../encoding_ring_mult.py](../rinocchio/encoding_ring_mult.py): `RingMultQRP` (interpolation points, target polynomial, gate set) |
+| Sec. 5.1, Fig. 2 | The nine-element SNARK verification equations | [../rinocchio_faithful.py](../demos/rinocchio_faithful.py): prover/verifier for the 7-wire Demo 1; [../nine_wire_proof.py](../rinocchio/nine_wire_proof.py): `NineWireProver.build_proof` / `NineWireSession.verify` for the Stage-A ciphertext-multiplication statement |
+| Sec. 7.2 | Regev-style encoding `Gen`/`E_sk`/`D_sk`/`Eval`, linear-only | [../encoding_regev.py](../rinocchio/encoding_regev.py): `RegevParams`, `RegevEncoding`, `LinearEvaluator` |
+| Sec. 7.2 noise budget | encoding correctness window | [../encoding_regev.py](../rinocchio/encoding_regev.py): the `RegevParams` bound `depth·((q−1)+(q−1)·lin_coeffs)·n·q·σ < Q/4` |
+| Sec. 7.3 | Two-layer architecture; ring match `q_enc = q_bgv`; multiplication via the ciphertext-component ring | Demo 4 (word-level match); Demo 3 / [../encoding_ring_mult.py](../rinocchio/encoding_ring_mult.py): `CiphertextRing` with `q` as both BGV ciphertext and QRP ring modulus |
+| Sec. 7.3 + App. D | QRP for ciphertext multiplication (tensor-product gates) | [../encoding_ring_mult.py](../rinocchio/encoding_ring_mult.py): `RingMultQRP`; [../nine_wire_proof.py](../rinocchio/nine_wire_proof.py) + [../nine_wire_stage_a.py](../rinocchio/nine_wire_stage_a.py): setup CRS (`alpha`/`beta`), gate construction, per-coordinate identity + scaled-quotient checks |
 | App. D/E | Relinearization / key switching excluded from the CRS | Stage A stops at the raw tensor product (the paper's boundary); Stage B is a **project extension** (below) |
-| Negacyclic ring `Z_q[X]/(Xⁿ+1)`, `q ≡ 1 mod 2n`, exceptional sets | ring prerequisites for the QRP | [../encoding_ring_mult.py](../encoding_ring_mult.py): `CiphertextRing`, `find_qb`, `is_prime` |
+| Negacyclic ring `Z_q[X]/(Xⁿ+1)`, `q ≡ 1 mod 2n`, exceptional sets | ring prerequisites for the QRP | [../encoding_ring_mult.py](../rinocchio/encoding_ring_mult.py): `CiphertextRing`, `find_qb`, `is_prime` |
 
 ## Project-specific choices (not paper mechanisms)
 
 - **Stage B relinearization circuit — project extension.** The
   composed 146-gate circuit that proves the BGV relinearization switch
-  itself ([../stage_b_circuit.py](../stage_b_circuit.py),
-  [../stage_b_client.py](../stage_b_client.py)) is educational code,
+  itself ([../stage_b_circuit.py](../rinocchio/stage_b_circuit.py),
+  [../stage_b_client.py](../rinocchio/stage_b_client.py)) is educational code,
   not a paper construction. The paper's protocol stops at the raw tensor
   product; a proof of the raw product must not be claimed to prove an
   independently relinearized ciphertext.
 - **Digit/CRT bridge.** The eight public digit vectors and their two
   derived views are a toy-specific bridge connecting the switch to the
   QRP statement, not a mechanism from the paper
-  ([../digit_bridge_circuit.py](../digit_bridge_circuit.py)).
+  ([../digit_bridge_circuit.py](../rinocchio/digit_bridge_circuit.py)).
 - **Binary BGV secret** (`{0,1}^n`, not the ternary shorthand) and the
   centered-binomial stand-in for the Gaussian noise
-  ([../encoding_bgv.py](../encoding_bgv.py)).
+  ([../encoding_bgv.py](../rinocchio/encoding_bgv.py)).
 - **`D_sk`-based root detection and image verification.** Sec. 7.2
   explicitly allows implementing these oracles with `D_sk`; this
   encoding's `D_sk` is exact, and the prover side (the point of the

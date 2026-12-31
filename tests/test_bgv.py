@@ -1,6 +1,6 @@
 """Tests for encoding_bgv.BGVEncryption: asymmetric two-component BGV.
 
-Run with:  python3 -m pytest test_bgv.py -v
+Run with:  python3 -m pytest tests/test_bgv.py -v
 """
 
 import os
@@ -8,7 +8,7 @@ import random
 
 import pytest
 
-from encoding_bgv import BGVParams, BGVEncryption
+from rinocchio.encoding_bgv import BGVParams, BGVEncryption
 
 # True randomness for tests (OS CSPRNG, seeded from osurandom).
 TRNG = random.Random(int.from_bytes(os.urandom(32), "big"))

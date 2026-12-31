@@ -20,12 +20,12 @@ import random
 
 import pytest
 
-from encoding_bgv import BGVParams, BGVEncryption
-from encoding_regev import RegevParams
-from encoding_ring_mult import CiphertextRing
-from nine_wire_circuit import stage_a_circuit
-from nine_wire_proof import PROOF_FIELDS, NineWireProver, NineWireSetup
-from nine_wire_stage_a import (open_stage_a_session, stage_a_setup,
+from rinocchio.encoding_bgv import BGVParams, BGVEncryption
+from rinocchio.encoding_regev import RegevParams
+from rinocchio.encoding_ring_mult import CiphertextRing
+from rinocchio.nine_wire_circuit import stage_a_circuit
+from rinocchio.nine_wire_proof import PROOF_FIELDS, NineWireProver, NineWireSetup
+from rinocchio.nine_wire_stage_a import (open_stage_a_session, stage_a_setup,
                                stage_a_wires)
 
 N = 32
@@ -370,7 +370,7 @@ import subprocess
 import sys
 import textwrap
 
-import nine_wire_keys as nwk
+import rinocchio.nine_wire_keys as nwk
 
 
 def test_public_package_roundtrip_proves_and_verifies(stack):
@@ -412,7 +412,7 @@ def test_malformed_public_package_rejected(stack, mutate):
 
 _PROVER_SCRIPT = textwrap.dedent("""
     import json, sys
-    import nine_wire_keys as nwk
+    import rinocchio.nine_wire_keys as nwk
     p = json.loads(sys.stdin.read())
     proof = nwk.prove_with_public_package(
         p["public_package"], p["q"], p["n"], p["Q"],
@@ -448,7 +448,9 @@ def test_prover_runs_in_fresh_interpreter(stack, tmp_path):
     })
     workdir = tmp_path  # fresh area, no secret files
     env = dict(os.environ)
-    env["PYTHONPATH"] = os.path.dirname(os.path.abspath(__file__))
+    # repo root: the child imports the rinocchio/benchmarks packages
+    env["PYTHONPATH"] = os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))
     proc = subprocess.run(
         [sys.executable, "-c", _PROVER_SCRIPT],
         input=payload, capture_output=True, text=True, cwd=workdir,

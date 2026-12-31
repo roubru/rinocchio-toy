@@ -18,8 +18,8 @@ and never touches the gate equations -- the verifier reads the wire
 values as its statement and checks the nine identities.
 """
 
-from nine_wire_circuit import stage_a_circuit
-from nine_wire_proof import NineWireProver, NineWireSetup
+from rinocchio.nine_wire_circuit import stage_a_circuit
+from rinocchio.nine_wire_proof import NineWireProver, NineWireSetup
 
 # Stage-A wire ids (see nine_wire_circuit.stage_a_circuit)
 WIRE_ONE, WIRE_C0, WIRE_C1 = 0, 1, 2

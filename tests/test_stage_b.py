@@ -6,7 +6,7 @@ the switch under the client's expected evaluation key, proved with the
 generic nine-element engine and verified with the generic verifier on
 its own expected parameters and key.
 
-Run with:  .venv/bin/python -m pytest test_stage_b.py -v
+Run with:  .venv/bin/python -m pytest tests/test_stage_b.py -v
 """
 import random
 import time
@@ -14,13 +14,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from circuit_qrp import GenericQRP
-from digit_bridge_circuit import digit_views
-from encoding_bgv import BGVEncryption, BGVParams, _decompose_coeffs
-from encoding_regev import RegevParams
-from encoding_ring_mult import CiphertextRing
-from nine_wire_proof import PROOF_FIELDS, NineWireProver, NineWireSetup
-from stage_b_circuit import (N_WIRES, StageBServer, build_stage_b_circuit,
+from rinocchio.circuit_qrp import GenericQRP
+from rinocchio.digit_bridge_circuit import digit_views
+from rinocchio.encoding_bgv import BGVEncryption, BGVParams, _decompose_coeffs
+from rinocchio.encoding_regev import RegevParams
+from rinocchio.encoding_ring_mult import CiphertextRing
+from rinocchio.nine_wire_proof import PROOF_FIELDS, NineWireProver, NineWireSetup
+from rinocchio.stage_b_circuit import (N_WIRES, StageBServer, build_stage_b_circuit,
                              measure_stage_b_rows, open_stage_b_session,
                              ring_to_scalar_gates, stage_b_scalar_constraints,
                              to_nine_wire_circuit, wire_index_lists,

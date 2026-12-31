@@ -12,7 +12,7 @@ the verification-before-decryption rule.
 ### Regev-style encoding (linear-only)
 
 Parameters `Γ = (q, Q, n)`, per
-[../encoding_regev.py](../encoding_regev.py):
+[../encoding_regev.py](../rinocchio/encoding_regev.py):
 
 | Function | Definition |
 |---|---|
@@ -35,7 +35,7 @@ checks.
 
 ### BGV-style FHE
 
-Per [../encoding_bgv.py](../encoding_bgv.py): `sk = s ←$ {0,1}^n`
+Per [../encoding_bgv.py](../rinocchio/encoding_bgv.py): `sk = s ←$ {0,1}^n`
 (binary, not ternary — a deliberate deviation), `pk = (a·s + t·e, −a)`,
 messages are arbitrary plaintext ring elements of `R_t` (an integer is
 the constant polynomial). `Eval` offers `add`, `scalar_mult` and a
@@ -53,7 +53,7 @@ binomial with hard bound `|e| ≤ 64`.
 | Verifier | encoding `sk`, secret point `tau`, blinding units, private verification package | — |
 
 All three SNARK provers (`Prover` in
-[../rinocchio_faithful.py](../rinocchio_faithful.py), `NineWireProver`,
+[../rinocchio_faithful.py](../demos/rinocchio_faithful.py), `NineWireProver`,
 `StageBServer`) are **key-less**: public CRS and public keys only. In
 Demo 4 the encoding `sk` is shared between client and verifier (the
 client encodes its own inputs); consistency between the BGV-encrypted
@@ -79,7 +79,7 @@ ciphertexts. The Stage-A circuit has 9 wires — the fixed `ONE` wire,
 the two ciphertext-component pairs `(c₀,c₁)`, `(c₀′,c₁′)`, the three
 product shares `d₀,d₁,d₂`, and the intermediate cross-term wire `w`
 (`WIRE_*` constants in
-[../nine_wire_stage_a.py](../nine_wire_stage_a.py)) — with 4
+[../nine_wire_stage_a.py](../rinocchio/nine_wire_stage_a.py)) — with 4
 multiplication gates:
 
 | Gate | Constraint |
@@ -91,7 +91,7 @@ multiplication gates:
 
 Exactly **nine proof elements** `{A, Â, B, B̂, C, Ĉ, D, D̂, F}`
 (`PROOF_FIELDS` in
-[../nine_wire_proof.py](../nine_wire_proof.py)) are transmitted — this
+[../nine_wire_proof.py](../rinocchio/nine_wire_proof.py)) are transmitted — this
 count is fixed by the proof layout and **independent of the circuit's
 wire count**: Stage A's 9-wire circuit and Stage B's 181-wire circuit
 both carry nine. `w` is a prover-only *witness* (it splits the cross
@@ -161,8 +161,8 @@ disagree; nothing here was retuned or truncated to hide it.
 
 Stage A's proof covers the raw triple only; it does **not** prove an
 independently relinearized ciphertext. Stage B
-([../stage_b_circuit.py](../stage_b_circuit.py),
-[../stage_b_client.py](../stage_b_client.py)) closes this with the
+([../stage_b_circuit.py](../rinocchio/stage_b_circuit.py),
+[../stage_b_client.py](../rinocchio/stage_b_client.py)) closes this with the
 project's own 146-gate circuit (181 wires: 47 public, 134
 intermediate) that proves the BGV relinearization switch itself: the
 raw tensor block, the base-256 byte-range bit conditions, native digit
@@ -194,12 +194,12 @@ server's output, with explicit branching (no bare `assert` on the
 acceptance path, so behavior is unchanged under `python3 -O`):
 
 - Demo 3: `open_stage_a_session(...).verify(proof)` then decrypt
-  ([../rinocchio_faithful.py](../rinocchio_faithful.py)).
+  ([../rinocchio_faithful.py](../demos/rinocchio_faithful.py)).
 - Stage B: `accept_stage_b` — strict schema, circuit identity against
   the client's own locally trusted compiled circuit, one proof
   verification, then exactly one BGV decryption of the returned pair;
   a rejected proof causes zero decryptions
-  ([../stage_b_client.py](../stage_b_client.py)).
+  ([../stage_b_client.py](../rinocchio/stage_b_client.py)).
 
 Flow for the Stage-A path:
 

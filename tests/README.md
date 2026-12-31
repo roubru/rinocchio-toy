@@ -10,14 +10,14 @@ excluded with `-m "not slow"`"). Run everything from the repo root.
 
 | File | Covers |
 |---|---|
-| [../test_bgv.py](../test_bgv.py) | BGV scheme: roundtrip over all 256 plaintexts, key separation, homomorphic ops incl. wrap, multiplicative roundtrip + noise budget, depth-2 chains, ciphertext validity |
-| [../test_bgv_switch.py](../test_bgv_switch.py) | The public BGV switch (digit convention, key layout) at the integration parameters |
-| [../test_circuit_qrp.py](../test_circuit_qrp.py) | Generic ring-compiler algebra (no encoding, no BGV) |
-| [../test_digit_bridge.py](../test_digit_bridge.py) | Bridge circuit: bit conditions, packed byte equalities, reconstruction, comparator bound |
-| [../test_ring_mult.py](../test_ring_mult.py) | Stage-A ring-multiplication proof: honest accept, decrypt to 5040, random plaintext pairs, tamper rejection (inputs, `d0`/`d1`/`d2`, coefficients, proof elements), bad witness, key-package validation |
-| [../test_nine_wire.py](../test_nine_wire.py) | Nine-element proof: schema/encoding validation, per-coordinate identities, instrumentation vs an independent oracle, work scaling independent of gate count |
-| [../test_stage_b.py](../test_stage_b.py) | Stage B compiler equivalence (ring vs scalar representations, constraint-for-constraint) plus a full-size honest Stage B run |
-| [../test_stage_b_integration.py](../test_stage_b_integration.py) | Stage B end-to-end acceptance: cross-process proof from the public package alone, digit-view recreation, verify-before-decrypt under `-O`, rejection matrix, benchmark-orchestration regression tests |
+| [../tests/test_bgv.py](../tests/test_bgv.py) | BGV scheme: roundtrip over all 256 plaintexts, key separation, homomorphic ops incl. wrap, multiplicative roundtrip + noise budget, depth-2 chains, ciphertext validity |
+| [../tests/test_bgv_switch.py](../tests/test_bgv_switch.py) | The public BGV switch (digit convention, key layout) at the integration parameters |
+| [../tests/test_circuit_qrp.py](../tests/test_circuit_qrp.py) | Generic ring-compiler algebra (no encoding, no BGV) |
+| [../tests/test_digit_bridge.py](../tests/test_digit_bridge.py) | Bridge circuit: bit conditions, packed byte equalities, reconstruction, comparator bound |
+| [../tests/test_ring_mult.py](../tests/test_ring_mult.py) | Stage-A ring-multiplication proof: honest accept, decrypt to 5040, random plaintext pairs, tamper rejection (inputs, `d0`/`d1`/`d2`, coefficients, proof elements), bad witness, key-package validation |
+| [../tests/test_nine_wire.py](../tests/test_nine_wire.py) | Nine-element proof: schema/encoding validation, per-coordinate identities, instrumentation vs an independent oracle, work scaling independent of gate count |
+| [../tests/test_stage_b.py](../tests/test_stage_b.py) | Stage B compiler equivalence (ring vs scalar representations, constraint-for-constraint) plus a full-size honest Stage B run |
+| [../tests/test_stage_b_integration.py](../tests/test_stage_b_integration.py) | Stage B end-to-end acceptance: cross-process proof from the public package alone, digit-view recreation, verify-before-decrypt under `-O`, rejection matrix, benchmark-orchestration regression tests |
 
 ## Commands
 
@@ -39,25 +39,26 @@ python3 -m pytest -q -m ""
 Focused examples:
 
 ```bash
-python3 -m pytest test_stage_b_integration.py -q -m "not slow"
-python3 -m pytest test_stage_b.py -q
+python3 -m pytest tests/test_stage_b_integration.py -q -m "not slow"
+python3 -m pytest tests/test_stage_b.py -q
 ```
 
 ## Subprocess tests
 
-`test_stage_b_integration.py` spawns `python -m stage_b_client` as a
+`test_stage_b_integration.py` spawns `python -m rinocchio.stage_b_client` as a
 subprocess (`sys.executable`) fed a data-only JSON request on stdin —
 the cross-process prover-holds-only-the-public-package check and the
 `-O` acceptance re-check. These runs are among the slowest tests.
 
 ## Smoke test (not pytest)
 
-[../smoke_nine_wire.py](../smoke_nine_wire.py) is a manual Stage-A
+[smoke_nine_wire.py](../demos/smoke_nine_wire.py) is a manual Stage-A
 harness: honest roundtrip, tamper rejections, bad-witness prover error
 vs verifier rejection, and random pairs (seeded, 10/10 random pairs):
 
 ```bash
-python3 smoke_nine_wire.py    # expect exit 0
+python3 -m demos.smoke_nine_wire    # expect exit 0
+python3 smoke_nine_wire.py             # root launcher, same behavior
 ```
 
 ## Expected duration and caveats

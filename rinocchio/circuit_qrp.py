@@ -45,7 +45,7 @@ verification layers live in encoding_ring_mult.py and consume the
 generic data structures produced here.
 """
 
-from encoding_ring_mult import (CiphertextRing, poly_add, poly_mul,
+from rinocchio.encoding_ring_mult import (CiphertextRing, poly_add, poly_mul,
                                 poly_scale)
 
 

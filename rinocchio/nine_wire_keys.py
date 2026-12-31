@@ -29,10 +29,10 @@ validated against exactly the nine PROOF_FIELDS.
 
 import json
 
-from encoding_regev import RegevEncoding, RegevParams
-from encoding_ring_mult import CiphertextRing
-from nine_wire_circuit import Circuit, LinearForm
-from nine_wire_proof import (PROOF_FIELDS, SIDES, Interp, NineWireProver,
+from rinocchio.encoding_regev import RegevEncoding, RegevParams
+from rinocchio.encoding_ring_mult import CiphertextRing
+from rinocchio.nine_wire_circuit import Circuit, LinearForm
+from rinocchio.nine_wire_proof import (PROOF_FIELDS, SIDES, Interp, NineWireProver,
                              NineWirePublicKey, NineWireVerificationKey)
 
 NINE_WIRE_PROVING_FORMAT_VERSION = 1

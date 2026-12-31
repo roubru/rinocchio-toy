@@ -9,7 +9,7 @@ message-case matrix, setup reuse, rejection of mismatched inputs
 verify-before-decrypt gate under `python3 -O`, and an audit of the
 verification path for inlined evaluator work.
 
-Run with:  .venv/bin/python -m pytest test_stage_b_integration.py -q
+Run with:  .venv/bin/python -m pytest tests/test_stage_b_integration.py -q
 The two full-size cases are marked `slow`; `-m "not slow"` skips them.
 """
 import json
@@ -22,18 +22,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from encoding_bgv import BGVEncryption, BGVParams, _decompose_coeffs, _pmul
-from encoding_regev import RegevParams
-from encoding_ring_mult import CiphertextRing
-from nine_wire_proof import PROOF_FIELDS, NineWireSetup
-from nine_wire_keys import (parse_circuit_identity, parse_proving_key,
+from rinocchio.encoding_bgv import BGVEncryption, BGVParams, _decompose_coeffs, _pmul
+from rinocchio.encoding_regev import RegevParams
+from rinocchio.encoding_ring_mult import CiphertextRing
+from rinocchio.nine_wire_proof import PROOF_FIELDS, NineWireSetup
+from rinocchio.nine_wire_keys import (parse_circuit_identity, parse_proving_key,
                             serialize_proof, serialize_proving_key,
                             serialize_verification_key)
-from stage_b_circuit import (StageBServer, build_stage_b_circuit,
+from rinocchio.stage_b_circuit import (StageBServer, build_stage_b_circuit,
                              open_stage_b_session,
                              stage_b_scalar_constraints,
                              to_nine_wire_circuit)
-import stage_b_client as sbc
+import rinocchio.stage_b_client as sbc
 
 # Demo 3 parameters (rinocchio_faithful.demo_cardiac_output).
 T3 = 1 << 16
@@ -147,7 +147,7 @@ def _decrypt_stage_a_triple(bgv, triple):
     FIRST, then center once -- centering each product separately would
     add three ~q/2 wraps.  Returns the full centered plaintext vector
     as residues mod t (all n coefficients)."""
-    from encoding_bgv import _center
+    from rinocchio.encoding_bgv import _center
     q, t, sk = bgv.p.q, bgv.p.t, bgv.sk
     d0, d1, d2 = triple
     s2 = bgv._pmul(sk, sk)
@@ -176,13 +176,15 @@ class TestCrossProcess:
                            diagnostic=True)
         assert payload["public_package"] == pub_text
         env = dict(os.environ)
-        env["PYTHONPATH"] = os.path.dirname(os.path.abspath(__file__))
+        # repo root: the child imports the rinocchio/benchmarks packages
+        env["PYTHONPATH"] = os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))
         # a fresh temporary working area, no secret files
         workdir = tmp_path / "work"
         workdir.mkdir()
         assert sorted(os.listdir(workdir)) == []
         proc = subprocess.run(
-            [sys.executable, "-m", "stage_b_client"],
+            [sys.executable, "-m", "rinocchio.stage_b_client"],
             input=json.dumps(payload), capture_output=True, text=True,
             cwd=str(workdir), env=env, timeout=900)
         assert proc.returncode == 0, proc.stderr[-3000:]
@@ -216,9 +218,11 @@ class TestCrossProcess:
                            sbc.stage_b_circuit_id(stack.c9))
         assert payload["diagnostic"] is False
         env = dict(os.environ)
-        env["PYTHONPATH"] = os.path.dirname(os.path.abspath(__file__))
+        # repo root: the child imports the rinocchio/benchmarks packages
+        env["PYTHONPATH"] = os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))
         proc = subprocess.run(
-            [sys.executable, "-m", "stage_b_client"],
+            [sys.executable, "-m", "rinocchio.stage_b_client"],
             input=json.dumps(payload), capture_output=True, text=True,
             cwd=str(tmp_path), env=env, timeout=900)
         assert proc.returncode == 0, proc.stderr[-3000:]
@@ -247,9 +251,11 @@ class TestCrossProcess:
                            sbc.stage_b_circuit_id(stack.c9),
                            diagnostic=True)
         env = dict(os.environ)
-        env["PYTHONPATH"] = os.path.dirname(os.path.abspath(__file__))
+        # repo root: the child imports the rinocchio/benchmarks packages
+        env["PYTHONPATH"] = os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))
         proc = subprocess.run(
-            [sys.executable, "-m", "stage_b_client"],
+            [sys.executable, "-m", "rinocchio.stage_b_client"],
             input=json.dumps(payload), capture_output=True, text=True,
             cwd=str(tmp_path), env=env, timeout=900)
         assert proc.returncode == 0, proc.stderr[-3000:]
@@ -273,7 +279,7 @@ class TestCrossProcess:
         assert differ >= 6
         session = sbc.open_stage_b_client_session(
             stack.vk, ring, ct, ctp, stack.evk, got["u"], z)
-        from nine_wire_keys import parse_proof
+        from rinocchio.nine_wire_keys import parse_proof
         assert session.verify(parse_proof(got["proof"], Q3, N3, ENCQ))
 
 
@@ -414,7 +420,7 @@ class TestOrdinaryProduct:
         plaintext coefficients of the accepted Stage A triple, the
         accepted Stage B pair and the independent test-only plaintext
         product oracle compared coefficientwise (cardiac scalars)."""
-        from nine_wire_stage_a import (WIRE_W, open_stage_a_session,
+        from rinocchio.nine_wire_stage_a import (WIRE_W, open_stage_a_session,
                                        stage_a_prover, stage_a_setup,
                                        stage_a_statement)
         rng = random.Random(SEED + 3)
@@ -461,7 +467,7 @@ class TestOrdinaryProduct:
         both Stage A and Stage B are verified before their decryptions,
         and ALL n coefficients of the accepted plaintexts equal the
         independent negacyclic product oracle computed in the test."""
-        from nine_wire_stage_a import (WIRE_W, open_stage_a_session,
+        from rinocchio.nine_wire_stage_a import (WIRE_W, open_stage_a_session,
                                        stage_a_prover, stage_a_setup,
                                        stage_a_statement)
         rng = random.Random(SEED + 11)
@@ -650,7 +656,7 @@ class TestRejection:
     def test_circuit_identifier_mismatch(self, ring, stack, base):
         """A response is refused when the client's own compiled-circuit
         identifier differs from the expected identity."""
-        from nine_wire_circuit import stage_a_circuit
+        from rinocchio.nine_wire_circuit import stage_a_circuit
         ct, ctp, resp = base
         # the client's OWN trusted compiled circuit and its identity
         own = stack.c9
@@ -766,7 +772,7 @@ class TestRejection:
         got = {k: resp[k] for k in ("u", "z", "proof")}
         # expected_id matches the response's declared identity, but the
         # client's OWN trusted compiled circuit is a different instance
-        from nine_wire_circuit import stage_a_circuit
+        from rinocchio.nine_wire_circuit import stage_a_circuit
         other = stage_a_circuit(ring, None)
         other.gate_points = tuple(ring.sample_unit()
                                   for _ in range(other.n_gates))
@@ -799,7 +805,7 @@ class TestRejection:
         """A package for a DIFFERENT circuit fails the identifier
         check before any proof work (parse_proving_key itself rejects
         a circuit_id that does not match the serialized circuit)."""
-        from nine_wire_circuit import stage_a_circuit
+        from rinocchio.nine_wire_circuit import stage_a_circuit
         ct, ctp, resp = base
         c_a = stage_a_circuit(ring, None)
         c_a.gate_points = tuple(ring.sample_unit()
@@ -811,8 +817,10 @@ class TestRejection:
         req = sbc.StageBClientRequest(pub, Q3, N3, ENCQ, M3, ct, ctp,
                                       stack.evk, "0" * 16)
         env = dict(os.environ)
-        env["PYTHONPATH"] = os.path.dirname(os.path.abspath(__file__))
-        proc = subprocess.run([sys.executable, "-m", "stage_b_client"],
+        # repo root: the child imports the rinocchio/benchmarks packages
+        env["PYTHONPATH"] = os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__)))
+        proc = subprocess.run([sys.executable, "-m", "rinocchio.stage_b_client"],
                               input=req.to_json(), capture_output=True,
                               text=True, cwd=str(tmp_path), env=env,
                               timeout=300)
@@ -847,7 +855,7 @@ class TestVerifierPath:
         resolved through the module attribute by the statement
         builder).  Bans use strict monkeypatching on existing
         attributes only -- no raising=False."""
-        from encoding_bgv import BGVEncryption as B
+        from rinocchio.encoding_bgv import BGVEncryption as B
 
         def ban(label):
             def _boom(*a, **k):
@@ -868,7 +876,7 @@ class TestVerifierPath:
                      "decrypt", "keygen", "relin_key"):
             monkeypatch.setattr(B, name, ban(f"BGVEncryption.{name}"))
 
-        import digit_bridge_circuit as db
+        import rinocchio.digit_bridge_circuit as db
         real_views = db.digit_views
 
         def traced_views(r, z):
@@ -878,7 +886,7 @@ class TestVerifierPath:
 
         monkeypatch.setattr(db, "digit_views", traced_views)
 
-        import nine_wire_proof as nwp
+        import rinocchio.nine_wire_proof as nwp
         real_verify = nwp.NineWireSession.verify
 
         def traced_verify(self, proof):
@@ -974,8 +982,8 @@ class TestVerifierPath:
                                                   circuit):
         """The instrumented session reports zero gate replay, zero
         ciphertext products and only the aggregated identities."""
-        from nine_wire_proof import NineWireSession
-        from nine_wire_keys import parse_proof
+        from rinocchio.nine_wire_proof import NineWireSession
+        from rinocchio.nine_wire_keys import parse_proof
         ct = stack.bgv.encrypt(stack.bgv.pk, 70)
         ctp = stack.bgv.encrypt(stack.bgv.pk, 72)
         resp = _response_dict(StageBServer(stack.pk, ring, ct, ctp,
@@ -1013,7 +1021,7 @@ class TestVerifierPath:
         ctp = stack.bgv.encrypt(stack.bgv.pk, 72)
         server = StageBServer(stack.pk, ring, ct, ctp, stack.evk)
         events = []
-        import stage_b_circuit as sbc_mod
+        import rinocchio.stage_b_circuit as sbc_mod
         real_tev = sbc_mod.StageBServer.traced_evaluation
 
         def counted_tev(self):
@@ -1022,7 +1030,7 @@ class TestVerifierPath:
 
         monkeypatch.setattr(sbc_mod.StageBServer,
                             "traced_evaluation", counted_tev)
-        import nine_wire_proof as nwp_mod
+        import rinocchio.nine_wire_proof as nwp_mod
         real_stmt = sbc_mod.StageBServer.wire_statement
         real_wit = sbc_mod.StageBServer.witness
         real_build = nwp_mod.NineWireProver.build_proof
@@ -1067,8 +1075,10 @@ def test_acceptance_path_is_optimization_safe():
     """The client acceptance path contains no `assert` statements, so
     `python3 -O` cannot silently skip its checks."""
     import ast
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "stage_b_client.py")
+    import inspect
+    # resolve the REAL production module behind the import, never a
+    # forwarding wrapper at the repository root
+    path = inspect.getsourcefile(sbc)
     with open(path) as fh:
         tree = ast.parse(fh.read())
     asserts = [n.lineno for n in ast.walk(tree)
@@ -1142,7 +1152,7 @@ def test_stage_b_request_json_round_trip():
 def test_compiled_identity_matches_proving_package(stack):
     """The locally compiled circuit identity equals the identifier the
     corresponding serialized proving package declares."""
-    import nine_wire_keys as nwk
+    import rinocchio.nine_wire_keys as nwk
     own = nwk.circuit_identity(stack.c9)
     assert own == parse_circuit_identity(serialize_proving_key(stack.pk))
 
@@ -1150,7 +1160,7 @@ def test_compiled_identity_matches_proving_package(stack):
 def test_proving_and_verification_packages_agree(stack):
     """Both key packages from the same setup refer to the same
     compiled circuit instance."""
-    import nine_wire_keys as nwk
+    import rinocchio.nine_wire_keys as nwk
     pid = parse_circuit_identity(serialize_proving_key(stack.pk))
     vid = parse_circuit_identity(serialize_verification_key(stack.vk))
     own = nwk.circuit_identity(stack.c9)
@@ -1160,7 +1170,7 @@ def test_proving_and_verification_packages_agree(stack):
 def test_request_carries_compiled_identity_through_json(stack):
     """A valid request survives JSON serialization and retains the
     correct compiled circuit identity derived locally."""
-    import nine_wire_keys as nwk
+    import rinocchio.nine_wire_keys as nwk
     ct = stack.bgv.encrypt(stack.bgv.pk, 3)
     ctp = stack.bgv.encrypt(stack.bgv.pk, 5)
     own = sbc.stage_b_circuit_id(stack.c9)
@@ -1177,7 +1187,7 @@ def test_request_carries_compiled_identity_through_json(stack):
 def test_package_mismatched_identity_rejected(stack):
     """A proving package whose declared identity does not match the
     client's expected identity is rejected by parse_proving_key."""
-    import nine_wire_keys as nwk
+    import rinocchio.nine_wire_keys as nwk
     text = serialize_proving_key(stack.pk)
     real = nwk.circuit_identity(stack.c9)
     # a perturbed expected identity is refused ...
@@ -1191,8 +1201,8 @@ def test_package_mismatched_identity_rejected(stack):
 def test_unrelated_package_rejected_by_identity(stack):
     """An unrelated proving package (a different compiled circuit)
     carries a different identity than the client's own."""
-    from nine_wire_circuit import stage_a_circuit
-    import nine_wire_keys as nwk
+    from rinocchio.nine_wire_circuit import stage_a_circuit
+    import rinocchio.nine_wire_keys as nwk
     c_a = stage_a_circuit(stack.ring, None)
     c_a.gate_points = tuple(stack.ring.sample_unit()
                             for _ in range(c_a.n_gates))
@@ -1283,7 +1293,7 @@ def test_unexpected_fields_rejected(ring):
 def test_envelope_circuit_id_consistency(stack):
     """The identifier the worker echoes is the client's OWN compiled
     identity, not something copied from an untrusted package."""
-    import nine_wire_keys as nwk
+    import rinocchio.nine_wire_keys as nwk
     own = nwk.circuit_identity(stack.c9)
     pair = ((0, 0), (0, 0))
     evk = ((tuple([0] * N3), tuple([0] * N3)),
@@ -1297,7 +1307,7 @@ def test_envelope_circuit_id_consistency(stack):
 
 # ---------------------------------------------------------------------------
 # Session 9: lightweight regression tests for the benchmark's correctness
-# machinery (benchmark_stages.py).  These reuse the module fixtures; no
+# machinery (benchmarks/benchmark_stages.py).  These reuse the module fixtures; no
 # CRS rebuild -- only BGV key material and the benchmark's pure helpers.
 # ---------------------------------------------------------------------------
 
@@ -1307,8 +1317,8 @@ def test_benchmark_direct_and_stage_b_pairs_identical(bgv, ring):
     relin switch -- the two public routines the benchmark compares --
     produce the IDENTICAL relinearized ciphertext pair, and the
     benchmark's independent oracle validates the plaintext."""
-    import benchmark_stages as bm
-    from encoding_bgv import _center, _pmul
+    import benchmarks.benchmark_stages as bm
+    from rinocchio.encoding_bgv import _center, _pmul
 
     ct = bgv.encrypt(bgv.pk, 70)
     ctp = bgv.encrypt(bgv.pk, 72)
@@ -1333,7 +1343,7 @@ def test_benchmark_direct_and_stage_b_pairs_identical(bgv, ring):
 def test_benchmark_check_decrypted_rejects_mismatch(bgv, ring):
     """_check_decrypted raises explicitly (never passes silently), so
     benchmark correctness holds even under python -O."""
-    import benchmark_stages as bm
+    import benchmarks.benchmark_stages as bm
 
     ct = bgv.encrypt(bgv.pk, 70)
     ctp = bgv.encrypt(bgv.pk, 72)
@@ -1344,7 +1354,7 @@ def test_benchmark_check_decrypted_rejects_mismatch(bgv, ring):
 
 def test_benchmark_expected_product_matches_scalar_message(bgv, ring):
     """The independent oracle reproduces the known scalar product."""
-    import benchmark_stages as bm
+    import benchmarks.benchmark_stages as bm
 
     ct = bgv.encrypt(bgv.pk, 70)
     ctp = bgv.encrypt(bgv.pk, 72)
@@ -1430,7 +1440,7 @@ def bench_stack(ring, bgv, monkeypatch):
     """A benchmark stack without any CRS: real BGV keys, a real Stage A
     prover-free statement builder and stub Stage B server / client
     acceptance, so the orchestration can be observed cheaply."""
-    import benchmark_stages as bm
+    import benchmarks.benchmark_stages as bm
 
     evk = bgv.relin_key()
     stub_ring = _FakeRing(bgv.p.q, bgv.p.n)
@@ -1483,7 +1493,7 @@ def test_benchmark_online_window_closes_before_post_processing(
     decryption: validation, noise measurement and size accounting all
     happen after it, and the timer is never stopped late by the
     caller."""
-    import benchmark_stages as bm
+    import benchmarks.benchmark_stages as bm
 
     stack, ring = bench_stack.stack, bench_stack.ring
     a_poly, b_poly, expected = bm.shared_inputs()
@@ -1517,7 +1527,7 @@ def test_benchmark_validation_covers_all_n_coefficients(bgv, ring):
     """A plaintext that differs in a NON-CONSTANT coefficient is
     refused, and the fixed expected product has exactly one nonzero
     coefficient."""
-    import benchmark_stages as bm
+    import benchmarks.benchmark_stages as bm
 
     ct = bgv.encrypt(bgv.pk, 70)
     ctp = bgv.encrypt(bgv.pk, 72)
@@ -1535,7 +1545,7 @@ def test_benchmark_shared_inputs_identical_across_paths(bench_stack):
     """All three paths measure the same operation: they encrypt the
     SAME message vectors, and the direct and Stage B paths share one
     input pair so their ciphertext outputs are comparable."""
-    import benchmark_stages as bm
+    import benchmarks.benchmark_stages as bm
 
     stack, ring = bench_stack.stack, bench_stack.ring
     a_poly, b_poly, expected = bm.shared_inputs()
@@ -1558,7 +1568,7 @@ def test_benchmark_shared_inputs_identical_across_paths(bench_stack):
 def test_benchmark_pair_identical_check_is_exact(bench_stack):
     """The direct-vs-Stage B identity claim is checked coefficient by
     coefficient and refuses any difference."""
-    import benchmark_stages as bm
+    import benchmarks.benchmark_stages as bm
 
     n = bench_stack.ring.n
     pair = (tuple([1] * n), tuple([2] * n))
@@ -1574,7 +1584,7 @@ def test_benchmark_diagnostic_bytes_come_from_the_same_response(
     """The diagnostic total and its increment are both measured from
     the SAME normal response, so the increment is exactly the
     difference between the two serializations of that one response."""
-    import benchmark_stages as bm
+    import benchmarks.benchmark_stages as bm
 
     stack, ring = bench_stack.stack, bench_stack.ring
     ct, ctp, _, expected = bm.fresh_pair(stack, ring)

@@ -22,8 +22,10 @@ circuit is a project extension, not a paper construction
 ## Quick start (no Sage needed)
 
 ```bash
-python3 rinocchio_faithful.py --no-fig2
+python3 -m demos.rinocchio_faithful --no-fig2
 ```
+(A root forwarding launcher keeps the old command line working:
+`python3 rinocchio_faithful.py --no-fig2` behaves identically.)
 
 Demos 2–4 are pure Python. Demo 3 encrypts `SV = 70` and `HR = 72`,
 has the key-less server compute the product with a Rinocchio proof,
@@ -34,7 +36,7 @@ client decrypts the VERIFIED product: CO = 70 * 72 = 5040
 ```
 
 **Demo 1 (optional)** runs the paper's Fig. 2 SNARK over the
-`GR(2⁸,2)` ring and needs Sage (`python3 rinocchio_faithful.py`). On a
+`GR(2⁸,2)` ring and needs Sage (`python3 -m demos.rinocchio_faithful`). On a
 Sage-less machine without `--no-fig2` the script exits non-zero; with
 `--no-fig2`, Demo 1 is reported UNEXECUTED and the run exits 0.
 
@@ -47,7 +49,7 @@ Sage-less machine without `--no-fig2` the script exits non-zero; with
 | Proof | none | 9-element proof of the 4 raw-product gates | 9-element proof of the composed circuit |
 | Client receives | ciphertext pair | `(d₀, d₁, d₂)` + proof | `(u₀, u₁)` + 8 public digit vectors + proof |
 | Client verifies, then decrypts | nothing / BGV-decrypts with `sk` | designated-verifier session on retained inputs + returned triple, then decrypts | envelope check against retained material + evaluation key, then decrypts the pair |
-| Source | [encoding_bgv.py](encoding_bgv.py) | [nine_wire_proof.py](nine_wire_proof.py), [nine_wire_stage_a.py](nine_wire_stage_a.py) | [stage_b_circuit.py](stage_b_circuit.py), [stage_b_client.py](stage_b_client.py) |
+| Source | [rinocchio/encoding_bgv.py](rinocchio/encoding_bgv.py) | [rinocchio/nine_wire_proof.py](rinocchio/nine_wire_proof.py), [rinocchio/nine_wire_stage_a.py](rinocchio/nine_wire_stage_a.py) | [rinocchio/stage_b_circuit.py](rinocchio/stage_b_circuit.py), [rinocchio/stage_b_client.py](rinocchio/stage_b_client.py) |
 
 Demo 2 exercises the BGV layer in isolation; Demo 4 runs the paper's
 Section 7 two-layer VC protocol (`MAP = (Sys + 2·Dia)/3` over
@@ -58,7 +60,8 @@ deliverable.
 
 | Guide | Covers |
 |---|---|
-| [docs/README.md](docs/README.md) | Reading order and source map |
+| [docs/README.md](docs/README.md) | Reading order, import-path migration |
+| [rinocchio/README.md](rinocchio/README.md) | Module responsibilities (source map) |
 | [docs/protocol.md](docs/protocol.md) | Schemes, roles, keys, three moduli, proof fields, Stage A/B statements |
 | [docs/paper-mapping.md](docs/paper-mapping.md) | Paper sections → code, project choices, unverified references |
 | [demos/README.md](demos/README.md) | The four demos, commands, expected outputs |

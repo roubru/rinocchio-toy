@@ -35,7 +35,7 @@ coordinate.  The target T(X) = prod_g (X - r_g) is monic of degree g.
 
 # CRT-coefficient helpers (reused from the Session-2 module: same math,
 # no dependency on the Session-2 proof structure)
-from encoding_ring_mult import poly_mul, poly_scale
+from rinocchio.encoding_ring_mult import poly_mul, poly_scale
 
 
 class LinearForm:
