@@ -13,8 +13,8 @@ plaintexts are the Z_256 coefficients) with the default Regev parameters
 (q = 256, Q = 2^61 - 1, n = 64); the VC demo runs the two-layer pipeline
 over Z_{2^32} words with Q = 2^127 - 1.  The cardiac-output demo (Stage
 A) adds the multiplication layer: encoding_ring_mult.py runs the QRP
-over the BGV ciphertext-component ring R_q with a 56-bit q and Q ~
-2^190.  NO zero-knowledge randomization (honest-prover scheme only),
+over the BGV ciphertext-component ring R_q with a 57-bit q slightly
+above 2^56 and Q ~ 2^190.  NO zero-knowledge randomization (honest-prover scheme only),
 strict prover/verifier key separation.
 
 ============================================================================
@@ -683,7 +683,11 @@ def demo_bgv_inputs(u):
 # ciphertext-component ring R_q (encoding plaintext modulus = q_bgv),
 # whose own multiplication gates do the arithmetic while the encoding
 # stays linear-only.  The relin switch itself stays outside the proved
-# circuit; proving the relinearized product is Stage B, still open.
+# circuit; the project's extra Stage B circuit (stage_b_circuit.py /
+# stage_b_client.py, 146 gates) proves the relinearization fold and is
+# fully implemented -- see the Benchmark and Design note sections of
+# README.md.  (Stage B is a project addition, not a paper
+# construction.)
 
 
 def demo_cardiac_output(sv=70, hr=72):
@@ -696,12 +700,16 @@ def demo_cardiac_output(sv=70, hr=72):
 
     Two-layer parameters (encoding_ring_mult.py has the full rationale):
       BGV / QRP ring: t = 2^16 (plaintext), q = QB = 72057594037928897
-        (prime, 1 mod 64, ~2^56), n = 32.  QB doubles as the QRP ring
-        modulus: 56 bits is the smallest find_qb output whose raw-tensor
-        decryption d0 + d1*s + d2*s^2 keeps every centered coefficient
-        (~t^2 * 2^20 < 2^47 worst case) inside the q/2 window -- a
-        28-bit QB makes the BGV layer inexact even though the SNARK
-        layer alone would only need an exceptional set.
+        (a 57-bit prime slightly above 2^56, = 1 mod 64), n = 32.  QB
+        doubles as the QRP ring modulus.  Its size comes from the raw
+        tensor decryption identity: the true centered value of
+        d0 + d1*s + d2*s^2 is (m + t*e0 + t*e1)*(m' + t*e0' + t*e1')
+        plus the cross terms, i.e. the message m*m' PLUS the summed
+        input noise terms (magnitude ~t^2 * 2^20 < 2^47 worst case)
+        before reduction mod t; the centered result must stay inside
+        the q/2 window, so q needs a wide margin above the noise bound
+        (a 28-bit QB makes the BGV layer inexact even though the SNARK
+        layer alone would only need an exceptional set).
       Regev encoding: Q = 2^190 + 51.  The setup draws the blinding
         factors alpha_* , beta < Q / (2 * K * q^2 * (q*E + q)) with K
         covering the prover's deepest blinded combination (the
@@ -802,7 +810,8 @@ def demo_cardiac_output(sv=70, hr=72):
     print(f"  noise: max|coef| = {worst} << q/2 = {qb // 2}")
     print("Cardiac output demo complete "
           "(genuine Rinocchio proof of encrypted multiplication; "
-          "relinearization proof remains Stage B)")
+          "the relinearized-product circuit is the separate Stage B "
+          "path, see stage_b_circuit.py / benchmark_stages.py)")
     return True
 
 
@@ -1083,9 +1092,13 @@ def run_demo(skip_fig2=False):
         print(f"structured linear-only forgeries accepted: {acc_ii}/{N}")
     else:
         u = {0: (1, 0), 1: (90, 0), 2: (60, 0), 6: (210, 0)}
-        honest_ok = tamper_rejected = None
+        honest_ok = None            # Demo 1 not executed: not a failure
         acc_i = acc_ii = 0
-        print("Demo 1 (GR(2^8,2) prover/verifier) skipped: Sage not available")
+        reason = ("skipped via --no-fig2" if skip_fig2
+                  else "Sage not available")
+        print(f"Demo 1 (GR(2^8,2) prover/verifier) {reason} -- "
+              "UNEXECUTED (an optional demonstration; it neither "
+              "passes nor fails)")
 
     print()
     print("--- FHE inputs (BGV-style encoding) ---")
@@ -1099,20 +1112,31 @@ def run_demo(skip_fig2=False):
 
     print()
     print("=== SUMMARY ===")
-    if honest_ok is not None:
+    if honest_ok is None:
+        print(f"honest accepted:           UNEXECUTED ({reason})")
+    else:
         print(f"honest accepted:           {honest_ok}")
         print(f"tamper rejected:           {tamper_rejected}")
         print(f"forgery (random) accepted: {acc_i}/{N}")
         print(f"forgery (structured) acc.: {acc_ii}/{N}")
     print(f"cardiac output (CO=SV*HR):  {co_ok}")
-    return (honest_ok and tamper_rejected and acc_i == 0 and acc_ii == 0
-            and co_ok and vc_ok)
+    # Success aggregation: a SKIPPED optional demonstration must not
+    # cause failure -- Demo 1 only contributes a boolean when it
+    # actually executes.  --no-fig2 is honored independently of Sage
+    # availability; any demonstration that DOES run and fails still
+    # forces a non-zero exit.
+    checks = [co_ok, vc_ok]
+    if honest_ok is not None:
+        checks += [honest_ok, tamper_rejected,
+                   acc_i == 0, acc_ii == 0]
+    return all(checks)
 
 
 if __name__ == "__main__":
-    if not SAGE_AVAILABLE and "--no-fig2" not in sys.argv:
+    skip = "--no-fig2" in sys.argv
+    if not skip and not SAGE_AVAILABLE:
         print("Sage is not installed; Demo 1 needs it.  Pass --no-fig2 to")
         print("run only the pure-Python demos (2-4).")
         raise SystemExit(1)
-    ok = run_demo(skip_fig2=not SAGE_AVAILABLE)
+    ok = run_demo(skip_fig2=skip or not SAGE_AVAILABLE)
     raise SystemExit(0 if ok else 1)

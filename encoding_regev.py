@@ -7,10 +7,16 @@ Parameters Gamma = (q, Q, n, alpha):
   n     : LWE dimension
   alpha : noise ratio, sigma = Q * alpha
 
-Encoding exactly as written in the paper (same scheme as [GMNO18, Nit19]):
+Encoding exactly as written in the paper (same scheme as [GMNO18, Nit19]).
+Encoding E_sk and decoding D_sk are DISTINCT functions of the secret
+sk: E_sk is the prover-side map producing a ciphertext (randomized,
+one-way without sk), D_sk is the verifier-side map recovering the
+plaintext:
     Gen:    s <- Z_q^n,                          sk = s
-    Esk(m): a <- Z_Q^n,  e <- chi_sigma(Z_q),   C = (<a>, <a,s> + q*e + m)
-    Dsk(C): m = (c1 - <a,s>) mod q
+    E_sk(m): a <- Z_Q^n,  e <- chi_sigma(Z_q),
+             C = (<a>, <a,s> + q*e + m)          (encoding, Esk in
+                                                 encoding_regev terms)
+    D_sk(C): m = (c1 - <a,s>) mod q              (decoding, Dsk)
 The q-scaling of the noise makes decoding EXACT modulo q: the plaintext slot
 is m itself (unit-width window in Z_Q), so there is no rounding and no
 ambiguity.  Correctness under linear homomorphisms holds as long as the

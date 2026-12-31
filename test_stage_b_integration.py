@@ -1293,3 +1293,60 @@ def test_envelope_circuit_id_consistency(stack):
     # worker echoes req.circuit_id; the client derives the same value
     # from its trusted compiled circuit
     assert req.circuit_id == own == sbc.stage_b_circuit_id(stack.c9)
+
+
+# ---------------------------------------------------------------------------
+# Session 9: lightweight regression tests for the benchmark's correctness
+# machinery (benchmark_stages.py).  These reuse the module fixtures; no
+# CRS rebuild -- only BGV key material and the benchmark's pure helpers.
+# ---------------------------------------------------------------------------
+
+def test_benchmark_direct_and_stage_b_pairs_identical(bgv, ring):
+    """The benchmark's headline comparability claim: on one fresh input
+    pair under one key set, the plain public multiply and the Stage B
+    relin switch -- the two public routines the benchmark compares --
+    produce the IDENTICAL relinearized ciphertext pair, and the
+    benchmark's independent oracle validates the plaintext."""
+    import benchmark_stages as bm
+    from encoding_bgv import _center, _pmul
+
+    ct = bgv.encrypt(bgv.pk, 70)
+    ctp = bgv.encrypt(bgv.pk, 72)
+    # the same input pair and evaluation key both paths use
+    evk = bgv.relin_key()
+    direct = bgv.multiply(ct, ctp)                      # instance API
+    d0, d1, d2 = BGVEncryption.tensor_product(ct, ctp, bgv.p.n, bgv.p.q)
+    stage_b = BGVEncryption.relin_switch(               # static API
+        d0, d1, d2, evk, bgv.p.n, bgv.p.q, 8)
+    assert tuple(tuple(x) for x in stage_b) == \
+        tuple(tuple(x) for x in direct), \
+        "direct BGV multiply and Stage B relin output differ"
+    # the benchmark's independent oracle validates the plaintext
+    decrypted = tuple(_center((direct[0][i] +
+                               _pmul(direct[1], bgv.sk,
+                                     bgv.p.n, bgv.p.q)[i]) % bgv.p.q,
+                              bgv.p.q) % bgv.p.t
+                      for i in range(bgv.p.n))
+    bm._check_decrypted(bgv, ring, ct, ctp, decrypted, "identical-pair")
+
+
+def test_benchmark_check_decrypted_rejects_mismatch(bgv, ring):
+    """_check_decrypted raises explicitly (never passes silently), so
+    benchmark correctness holds even under python -O."""
+    import benchmark_stages as bm
+
+    ct = bgv.encrypt(bgv.pk, 70)
+    ctp = bgv.encrypt(bgv.pk, 72)
+    with pytest.raises(bm.BenchmarkCheckError):
+        bm._check_decrypted(bgv, ring, ct, ctp,
+                            [0] * ring.n, "tampered")
+
+
+def test_benchmark_expected_product_matches_scalar_message(bgv, ring):
+    """The independent oracle reproduces the known scalar product."""
+    import benchmark_stages as bm
+
+    ct = bgv.encrypt(bgv.pk, 70)
+    ctp = bgv.encrypt(bgv.pk, 72)
+    expected = bm._expected_product(ring, bgv, ct, ctp)
+    assert expected[0] == (70 * 72) % bgv.p.t

@@ -133,15 +133,15 @@ The three Def. 6 functions map onto the protocol as follows:
 | Parameter | Value | Meaning |
 |---|---|---|
 | BGV/QRP plaintext `t` | `2¹⁶` | `SV`, `HR`, `CO` all fit; plaintext window |
-| BGV/QRP ciphertext `q` | `72057594037928897` (`find_qb(32, 56)`, prime ≡ 1 mod 64, ≈ `2⁵⁶`) | doubles as the QRP ring modulus |
+| BGV/QRP ciphertext `q` | `72057594037928897` (`find_qb(32, 56)`; a **57-bit** prime slightly above `2⁵⁶`, ≡ 1 mod 64) | doubles as the QRP ring modulus |
 | Ring `n` | `32` | negacyclic length |
 | Encoding `Q` | `2¹⁹⁰ + 51` | Regev ciphertext modulus; the window for the blinding combinations |
-| Encoding `depth` / `sigma` | `2` / `1` | explicit small noise; budget asserted by `RegevParams` |
+| Encoding `depth` / `sigma` | `3` / `1` | explicit small noise; budget asserted by `RegevParams` |
 | `alpha` | random `< Q/(8·K·q²)`, `K = 128` | window-safe blinding scalar (see Demo 3 below) |
 
 Three distinct moduli, kept separate throughout: `t = 2¹⁶` (BGV
-plaintext), `q = 2⁵⁶`-ish (BGV ciphertext = QRP ring), `Q ≈ 2¹⁹⁰`
-(outer Regev encoding ciphertext).
+plaintext), `q` slightly above `2⁵⁶` — the 57-bit prime above (BGV
+ciphertext = QRP ring), `Q ≈ 2¹⁹⁰` (outer Regev encoding ciphertext).
 
 **Demo 4 — two-layer VC protocol:**
 
@@ -161,8 +161,10 @@ plaintext), `q = 2⁵⁶`-ish (BGV ciphertext = QRP ring), `Q ≈ 2¹⁹⁰`
 ## Demo 1 — the Fig. 2 SNARK (main demo)
 
 > Requires Sage (the `GR(2⁸,2)` ring). On a Sage-less machine, run
-> `python rinocchio_faithful.py --no-fig2` for Demos 2–4 only; the
-> module imports cleanly and exits non-zero without `--no-fig2`.
+> `python rinocchio_faithful.py --no-fig2` for Demos 2–4 only: Demo 1
+> is reported as UNEXECUTED and the process still exits 0. Without
+> `--no-fig2` on a Sage-less machine the demo reports the missing
+> dependency and exits non-zero.
 
 Circuit: a 7-wire toy circuit over `GR(2⁸,2) = (Z/256)[t]/(t²+t+1)`
 (Lagrange-basis wire selectors; IO wires {0,1,2,6}, mid wires {3,4,5},
@@ -249,16 +251,20 @@ the encoding `sk`, or the secret evaluation point.
 
 **Why `q ≈ 2⁵⁶` and `Q ≈ 2¹⁹⁰`** (the two noise windows):
 
-* **BGV window**: the raw-tensor decryption sums three products, each
-  coefficient of which has true magnitude `~t²·2²⁰ < 2⁴⁷`; centering
-  must land inside `q/2`, so `q` needs `> 2⁴⁸` with margin — a 28-bit
-  `q` makes the BGV layer inexact (2⁵⁶ gives ~200× margin).
+* **BGV window**: the raw-tensor decryption sums three products,
+  `d₀ + d₁·s + d₂·s² = m·m′ + (e₀ + e₁·s + e₂·s²)` — the identity
+  carries **both** the message term `m·m′` and the input-noise terms,
+  each product coefficient of which has true magnitude `~t²·2²⁰ <
+  2⁴⁷` for the input noise alone; centering must land inside `q/2`,
+  so `q` needs `> 2⁴⁸` with margin — a 28-bit `q` makes the BGV layer
+  inexact (a 57-bit `q` gives ~200× margin).
 * **Encoding window**: the setup's blinding scalar must satisfy
   `alpha·K·q²·8 < Q` with `K = 128` covering the prover's deepest
   blinded combination, because a Z_Q scalar times an operand carrying
-  `q·e` noise consumes `Q`-scale window. At `q ≈ 2⁵⁶` this forces
+  `q·e` noise consumes `Q`-scale window. At `q ≈ 2⁵⁶` (57-bit
+  magnitude) this forces
   `Q ≈ 2¹⁹⁰` — merely increasing `Q` at a small `q` does not fix the
-  QRP ring compatibility; the 56-bit prime `q ≡ 1 mod 64` (with
+  QRP ring compatibility; the 57-bit prime `q ≡ 1 mod 64` (with
   `find_qb`) provides the exceptional set and invertible interpolation
   denominators.
 
@@ -345,8 +351,10 @@ coincides with the true integer quotient `MAP = 100`.
   secret-key encryptions from the CRS — Appendix D/E discussion): the
   Stage-A proof covers the raw tensor product, and a proof of the raw
   product must not be claimed to prove an independently relinearized
-  ciphertext. Stage B (proving the relinearization digit decomposition
-  and its relation to the folded ciphertext) is the open boundary.
+  ciphertext. Stage B closes this gap with the project's extra
+  circuit: [stage_b_circuit.py](stage_b_circuit.py) proves the
+  relinearization digit decomposition and its relation to the folded
+  ciphertext (implemented and benchmarked below — not an open item).
 * The 7-wire demo keeps the secret CRS point `s` verifier-only (the
   paper's setup draws it secretly; a public-`s` variant would weaken
   the blinding).
@@ -356,12 +364,12 @@ coincides with the true integer quotient `MAP = 100`.
 | Paper (Ganesh, Nitulescu, Soria-Vazquez 2021) | What it defines | Where it lives |
 |---|---|---|
 | Sec. 3, Def. 1–2 | QRP / polynomial commitment machinery | [encoding_ring_mult.py](encoding_ring_mult.py): `RingMultQRP` (interpolation points, target polynomial `T`, gate set) |
-| Sec. 5, Fig. 2 | The 9-element SNARK verification equations | [rinocchio_faithful.py](rinocchio_faithful.py): prover/verifier for the 7-wire demo; [nine_wire_proof.py](nine_wire_proof.py): `NineWireProver.build_proof` / `NineWireSession.verify` for the Stage-A ciphertext-multiplication statement |
+| Sec. 5.1, Fig. 2 | The 9-element SNARK verification equations | [rinocchio_faithful.py](rinocchio_faithful.py): prover/verifier for the 7-wire demo; [nine_wire_proof.py](nine_wire_proof.py): `NineWireProver.build_proof` / `NineWireSession.verify` for the Stage-A ciphertext-multiplication statement |
 | Sec. 7.2 | Regev-style encoding, `Gen`/`Esk`/`Dsk`/`Eval`, linear-only | [encoding_regev.py](encoding_regev.py): `RegevParams`, `RegevEncoding` (`gen`, `encode`, `decode`, `eval_linear`, image/root oracles) |
 | Sec. 7.2 noise budget | encoding correctness window | [encoding_regev.py](encoding_regev.py): `RegevParams` bound `depth·((q−1)+(q−1)·lin_coeffs)·n·q·sigma < Q/4` |
 | Sec. 7.3 | Two-layer architecture; ring match `q_enc = q_bgv`; multiplication via the ciphertext-component ring | Demo 4 (word-level match) and Demo 3 / [encoding_ring_mult.py](encoding_ring_mult.py): `CiphertextRing` with `q` as both BGV ciphertext modulus and QRP ring modulus |
 | Sec. 7.3 + App. D | QRP for ciphertext multiplication (tensor-product gates) | [encoding_ring_mult.py](encoding_ring_mult.py): `RingMultQRP` (gate points, target polynomial); [nine_wire_proof.py](nine_wire_proof.py) + [nine_wire_stage_a.py](nine_wire_stage_a.py): setup CRS (`alpha`/`beta`), gate construction, per-coordinate identity + scaled quotient checks |
-| Sec. 7.2–7.4 (revised ePrint 2021/322) | Two-layer construction: BGV layer + encoding layer; designated-verifier decode; multiplication layer | Demo 4; [encoding_regev.py](encoding_regev.py) + [encoding_bgv.py](encoding_bgv.py): `eval_linear` + `BGVEncryption.multiply` under the ring match `q_bgv = q` |
+| Sec. 7.1–7.3 | Two-layer construction: HE layer + encoding layer; designated-verifier decode; multiplication via the ciphertext-component ring | Demo 4; [encoding_regev.py](encoding_regev.py) + [encoding_bgv.py](encoding_bgv.py): `eval_linear` + `BGVEncryption.multiply` under the ring match `q_bgv = q` |
 | App. D/E | Relinearization / key switching excluded from the CRS | not covered by the paper's proof (Stage A boundary); the project's extra Stage B circuit (below) closes this: [stage_b_circuit.py](stage_b_circuit.py) proves `BGVEncryption.multiply` + `evk` relinearization |
 | Negacyclic ring `Z_q[X]/(Xⁿ+1)`, `q ≡ 1 mod 2n`, exceptional sets | ring prerequisites for the QRP | [encoding_ring_mult.py](encoding_ring_mult.py): `CiphertextRing`, `find_qb`, `is_prime` |
 
@@ -370,22 +378,30 @@ coincides with the true integer quotient `MAP = 100`.
 **Public-only proving.** All three SNARK provers (`Prover` in
 rinocchio_faithful.py, `NineWireProver`, `StageBServer`) hold only the
 public CRS, public evaluation keys and ciphertexts. Neither the BGV
-secret key nor the encoding decode key `Esk` ever reaches a prover;
-decoding is a designated-verifier oracle (`Dsk`, verifier-side only).
+secret key nor the encoding secret key `E_sk` ever reaches a prover;
+decoding is a designated-verifier oracle (`D_sk`, verifier-side only —
+`E_sk` encodes, `D_sk` decodes).
 
 **The three moduli.** (1) plaintext modulus `t` (Demo 3: `t = 2¹⁶`);
-(2) BGV ciphertext modulus `q` (Demo 3: 56-bit prime `q ≡ 1 mod 64`,
+(2) BGV ciphertext modulus `q` (Demo 3: the 57-bit prime
+`72057594037928897`, slightly above `2⁵⁶`, `≡ 1 mod 64`;
 double use as the QRP ring modulus, Sec. 7.3); (3) encoding modulus
 `Q` (Demo 3: `Q = 2¹⁹⁰ + 51`), chosen against the Def. 6 / Sec. 7.2
 noise budget `depth·((q−1) + (q−1)·lin_coeffs)·n·q·σ < Q/4`.
 
 **Nine encoded elements (Stage A).** The verified relation covers the
-raw tensor product `(d₀, d₁, d₂)` of two encryptions. Nine wires are
-encoded: `WIRE_ONE`, the two ciphertext-component pairs
-`(c₀,c₁)`, `(c₀′,c₁′)`, the three product shares `d₀,d₁,d₂`, and the
-quotient wire `w` (see `WIRE_*` constants in
-[nine_wire_stage_a.py](nine_wire_stage_a.py)). The 9-element proof
-matches Fig. 2's verification equations.
+raw tensor product `(d₀, d₁, d₂)` of two encryptions. Nine *proof*
+elements `{A, Â, B, B̂, C, Ĉ, D, D̂, F}` are transmitted — matching
+Fig. 2's verification equations. This count is fixed by the proof
+layout and is **independent of the circuit's wire count**: a Stage A
+circuit happens to encode its nine wires (`WIRE_ONE`, the two
+ciphertext-component pairs `(c₀,c₁)`, `(c₀′,c₁′)`, the three product
+shares `d₀,d₁,d₂`, and the intermediate cross-term wire `w` —
+see `WIRE_*` constants in [nine_wire_stage_a.py](nine_wire_stage_a.py)),
+but Stage B's 181-wire circuit carries the same nine proof elements.
+In the proof algebra, `w` is an intermediate cross-term *witness* and
+`H` is the *quotient polynomial* (`H = P/T`; in the paper's notation
+`h(x)`, with `D = E(h(s))`) — neither is one of the nine elements.
 
 **Stage A triple vs Stage B pair.** Stage A's honest output is the
 triple `(d₀, d₁, d₂)` with the identity `d₀ + d₁·s + d₂·s² =
@@ -393,7 +409,9 @@ m·m′ (mod q)`; the client decrypts by summing the shares mod `q`
 first, centering once, then reducing mod `t`. Stage B instead proves
 the *relinearized* ciphertext: a **pair** `(e₀, e₁)` plus **eight
 public digit vectors** (the 8-slot evaluation-key output decomposition;
-2,048 auxiliary bytes in the benchmark). The Stage B circuit's public
+2,048 B raw fixed-width, 1,128–1,142 B measured as serialized JSON —
+the benchmark reports the JSON text, not raw buffers). The Stage B
+circuit's public
 inputs include all eight digit vectors, so the statement covers exactly
 what the client receives.
 
@@ -405,14 +423,17 @@ canonical builder (`digit_bridge_circuit.digit_views`), so
 `CRT(P_k)[j] = z_k[j]` holds by construction — the verifier never
 accepts two independent views and performs no digit division (this is
 the cross-check exercised in `test_stage_b.py`). Disclosure/communication
-cost: the eight digit vectors are **public inputs** (2,048 auxiliary
-bytes on the wire; measured in the benchmark total). They expose
+cost: the eight digit vectors are **public inputs** (2,048 B raw
+fixed-width; measured serialized-JSON contribution in the benchmark
+total). They expose
 information equivalent to the raw `d₂` component — the setting is
 non-ZK, and `d₂` is a deterministic function of the public inputs.
 This bridge is a toy-specific design choice, not a paper mechanism.
 
-**Paper protocol vs project's extra circuit.** The paper (revised
-ePrint 2021/322, Sec. 5.1 and 7.2–7.4) proves the encoding layer over
+**Paper protocol vs project's extra circuit.** The paper (Ganesh,
+Nitulescu, Soria-Vazquez, `ganesh2021.pdf` — Sec. 5.1 and 7.2–7.3;
+the revised ePrint 2021/322 section numbering is *not* verified
+against the supplied PDF) proves the encoding layer over
 the raw tensor product only. The Stage B circuit
 ([stage_b_circuit.py](stage_b_circuit.py), 146 gates, 181 wires) is a
 **project addition** that additionally proves the BGV relinearization
@@ -420,45 +441,94 @@ switch; it is educational code, not a paper construction.
 
 ## Benchmark
 
-Reproduce with (Python 3.13, no Sage; medians of 5 runs, one warm-up,
-seed 20261231, `t = 2¹⁶`, `q = 72057594037928897`, `n = 32`, `m = 57`,
-`Q = 2¹⁹⁰ + 51`, depth 3, σ = 1, inputs 70·72 = 5040):
+Reproduce with:
 
 ```bash
 .venv/bin/python benchmark_stages.py --reps 5 --diagnostics
 ```
 
-Offline (once, reusable across runs — **excluded** from online medians):
+**Environment / methodology for the tables below** (all figures are
+one fresh run of that command; medians of 5 runs, one warm-up per path,
+n = 5 samples per measurement unless labeled otherwise):
+
+* Python 3.13.5 (`.venv`), Linux x86_64, Intel Core i7-4770 @ 3.40 GHz,
+  no Sage installed.
+* Parameters: `t = 2¹⁶`, `q = 72057594037928897` (57-bit prime slightly
+  above `2⁵⁶`, ≡ 1 mod 64), `n = 32`, `m = 57`, `Q = 2¹⁹⁰ + 51`,
+  depth 3, σ = 1, inputs 70·72 = 5040.
+* Randomness: the QRP ring/CRS randomness is **seeded** (`--seed`,
+  default 20261231) so CRS-dependent sizes are reproducible; every BGV
+  key (sk/pk/evk) and every input encryption uses fresh **OS-backed**
+  `secrets` draws and is *not* reproducible.
+* Comparability: one freshly encrypted input pair per repetition,
+  passed to all three paths (direct BGV, Stage A, Stage B) under the
+  same BGV sk/pk/evk. Input encryption is timed separately (not part of
+  server computation). The benchmark verified per repetition — with
+  explicit checks, never `assert` — that every decrypted plaintext
+  coefficient equals the independently expected negacyclic product, and
+  that direct BGV and Stage B produce **identical ciphertext pairs**
+  (all 5 reps: identical ✓).
+* Timing windows are **non-overlapping**: server evaluation,
+  witness/statement preparation, proof generation, response framing,
+  client statement prep, verification, decryption, then a separate
+  outer `time.perf_counter()` **end-to-end** wall interval per path.
+  End-to-end is measured independently and is *not* the sum of the
+  phase windows (framing between phases is deliberately excluded from
+  the windows, so the two disagree slightly by design). Stage B uses
+  one traced evaluation reused for both the response and the
+  diagnostics — the trace is never recomputed for timing.
+
+Offline setup (once, reusable across all repetitions — **excluded**
+from online figures; each item a single measurement):
 
 | Item | Stage A | Stage B |
 |---|---|---|
-| circuit compile | 0.0016 s | 0.0118 s |
-| CRS generation | 0.18 s | 52.0 s |
-| package serialization | 0.072 s | 37.1 s |
-| public package size | 1,447,552 B | 95,909,084 B |
-| verify-key package | 6,101 B | 132,909 B |
+| circuit compile | 0.0010 s | 0.0104 s |
+| CRS generation | 0.1744 s | 53.03 s |
+| package serialization | 0.0874 s | 36.58 s |
+| proving package (serialized JSON) | 1,447,552 B | 95,909,084 B |
+| verification package (serialized JSON) | 6,101 B | 132,909 B |
 
-Online (per query, median of 5; shared eval key 4,096 B / 8 slots; BGV
-pk 512 B itemized separately):
+Shared online keys (single samples, sizes labeled with their actual
+representation): BGV evaluation key **4,096 B raw payload** (512
+coefficients across 8 slots, fixed-width; not JSON); BGV public key
+**512 B raw payload** (64 coefficients).
+
+Online, per query (medians, n = 5; phase windows non-overlapping;
+Stage A splits witness + statement preparation into its own window):
 
 | Phase | Direct BGV | Stage A | Stage B |
 |---|---|---|---|
-| evaluation (incl. trace/witness where built) | 0.0062 s | 0.0016 s | 1.6324 s¹ |
-| proof generation² | — | 0.0093 s | (in ¹) |
-| response framing | 0.0002 s | 0.0025 s | 0.0153 s |
-| client statement prep | — | 0.0024 s | 0.2116 s |
-| verification | — | 0.0040 s | 0.0094 s |
-| decryption | 0.0002 s | 0.0006 s | 0.0002 s |
-| **end-to-end (sum of windows)** | **0.0064 s** | **0.0205 s** | **1.9154 s** |
-| proof bytes | — | 564,658 B | 564,679 B |
-| auxiliary bytes | — | — | 2,048 B |
-| ciphertext bytes | 512 B | 768 B (raw triple) | 512 B (pair) |
-| **total server response** | **1,213 B** | **566,490 B** | **567,097 B** |
+| server evaluation | 0.0061 s | 0.0014 s | 1.5024 s¹ |
+| witness + statement prep (server) | — | 0.0002 s | (in ¹) |
+| proof generation | — | 0.0100 s | (in ¹) |
+| response framing (JSON) | 0.0001 s | 0.0027 s | 0.0021 s |
+| client statement prep + session opening | — | 0.0028 s | 0.1956 s |
+| verification | — | 0.0032 s | 0.0077 s |
+| *client stmt + verification* | — | *0.0070 s* | *0.2021 s* |
+| BGV decryption after acceptance | 0.0001 s | 0.0004 s | 0.0002 s |
+| **end-to-end wall (outer interval)** | **0.0069 s** | **0.0259 s** | **1.7116 s** |
 
-¹ single timed window around the whole traced evaluation + statement +
-witness + proof build (`response(with_trace=True)`); no double counting.
-² Stage A only: quotient polynomial + encoding generation, timed
-separately from tensor evaluation.
+¹ Stage B: one window around the traced evaluation *including* the
+server-side witness/statement build and proof generation
+(`response(with_trace=True)`); the diagnostics consume the same trace
+and add no timed work.
+
+Serialized sizes (medians, n = 5; **measured JSON text, not raw
+buffers**; ranges in parentheses):
+
+| Item | Direct BGV | Stage A | Stage B |
+|---|---|---|---|
+| proof bytes | — | 564,787 (564,705–564,793) | 564,783 (564,705–564,836) |
+| ciphertext output bytes | 1,207 (1,202–1,210) | 1,817 (1,810–1,819) | 1,207 (1,202–1,210) |
+| auxiliary digit-vector bytes | — | — | 1,132 (1,128–1,142)² |
+| total server response | 1,214 (1,209–1,217) | 566,617 (566,540–566,626) | 567,179 (567,103–567,246) |
+| optional diagnostic extra (`wire_statement`) | — | — | 587,549 B (single sample) |
+
+² raw fixed-width the eight digit vectors would occupy is 8·32·8 =
+2,048 B; the 1,128–1,142 B figure is the **measured** serialized-JSON
+contribution, which is smaller because JSON text compresses zeros and
+short decimal strings.
 
 Circuit metrics: Stage A — 4 gates, 9 wires (8 public, 1 intermediate),
 T-degree 4, H-degree bound 2, observed 2. Stage B — 146 gates, 181 wires
@@ -467,18 +537,46 @@ observed 144. Observed degrees measured as the top nonzero quotient
 coefficient index (`--diagnostics`, untimed).
 
 Noise measured: max |centered coefficient| of the decrypted ciphertext
-(inner-product convention `t·E + m`, centered once): direct BGV
-7.6·10¹³, Stage B 1.1·10¹⁴ — both far below `q/2 ≈ 3.6·10¹⁶`.
+is the **centered inner product `t·E + m`** — message *plus* noise,
+centered once mod `q` (not a pure-error quantity): direct BGV
+6.9·10¹³, Stage B 6.9·10¹³ — both far below `q/2 ≈ 3.6·10¹⁶`.
 
-Honest readings: all three paths decrypt 5040 correctly. The two SNARK
-paths trade ~0.2–1.9 s of online time and ~0.57 MB of response for a
-proof of correctness; Stage B additionally pays ~52 s CRS + ~96 MB
-offline. End-to-end excludes client-side BGV encryption (input prep is
-not server work). Single-run items: none beyond the medians above
-(offline costs measured once, labeled as single runs).
+**Interpretation.**
 
-Test status: full suite 267 passed (`pytest -m "" -q`), Stage B
-integration 83 passed, `test_stage_b.py` 21 passed (also 83 under
-`-O`); `smoke_nine_wire.py` exits 0. Demos 2–4 run on this
-Sage-less machine; Demo 1 requires Sage. Deviations from the paper are
-listed in the honesty notes above.
+* **Proof size vs circuit size.** Both SNARK paths transmit the same
+  ~564.8 KB nine-element proof regardless of circuit: Stage B's
+  146-gate circuit produces a proof the same size as Stage A's
+  4-gate circuit. A fixed proof-element count does **not** establish
+  constant *total* verification work: the verifier still evaluates the
+  statement over every wire (Stage A: 288/32/768 decode/identity/
+  public-eval session calls; Stage B: 288/32/4,512) and the
+  verification key scales with the circuit (6.1 KB vs 132.9 KB).
+* **Offline setup and reusable material.** CRS generation +
+  serialization dominate: ~0.26 s for Stage A vs ~89.6 s for Stage B
+  (~96 MB proving package). Once generated, the packages are reusable
+  across arbitrarily many queries.
+* **Online proving costs.** Stage A's online proving is ~10 ms
+  (proof generation) plus ~1.4 ms tensor evaluation. Stage B's traced
+  relinearization evaluation is ~1.5 s — the dominant online cost.
+* **Public statement construction vs proof verification.** For Stage
+  B the client's statement preparation + session opening (~0.20 s)
+  dwarfs the actual proof verification (~0.008 s); for Stage A both are
+  milliseconds. Verification cost tracks the statement/wire structure,
+  not the proof length.
+* **Direct BGV vs verified computation.** Verified computation costs
+  roughly 4× (Stage A) to ~250× (Stage B) the wall time of the same
+  multiplication done directly, and ~470–570× the response bytes.
+* **Auxiliary-data communication overhead.** The relinearization
+  proof's extra public digit vectors add ~1.1 KB of JSON — under 0.2%
+  of the response, which is already proof-dominated.
+
+Correctness (untimed): all 5 repetitions of all three paths decrypt
+5040 with every plaintext coefficient validated against the
+independent expected product; direct BGV and Stage B ciphertext pairs
+identical per rep; Stage B responses accepted through the real client
+parser with the locally trusted compiled-circuit identity.
+
+Test status: see the session status file for the latest regression
+counts. Demos 2–4 run on this Sage-less machine; Demo 1 requires Sage
+and is reported as UNEXECUTED by `--no-fig2` (exit 0). Deviations from
+the paper are listed in the honesty notes above.

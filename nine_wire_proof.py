@@ -1,5 +1,5 @@
 """nine_wire_proof.py -- the nine-element Rinocchio proof of the revised
-paper's Sec. 5.1 / Fig. 1 (spec Sec. 6), over the generic circuit
+paper's Sec. 5.1 / Fig. 2 (spec Sec. 6), over the generic circuit
 representation in nine_wire_circuit.py.
 
 This is a SEPARATE, typed construction and, since Session 4, the ONLY
@@ -34,7 +34,18 @@ Notation (spec Sec. 6)
       D = LC(Power, H)      D_hat = LC(PowerHat, H)
       F = LC(Span, a_M)
 
-  Verification (lower case = decoded proof value, d = H(tau)):
+  Here w (Stage A: w = c0*c1') is an INTERMEDIATE CROSS-TERM WITNESS
+  (prover-only; it splits the tensor cross term d1 so the gate set
+  stays multiplicative), and H is the QUOTIENT POLYNOMIAL of the
+  gate-combination identity: H = P / T with T the target polynomial
+  vanishing at every gate point.  H is an encoding-layer polynomial,
+  NOT to be confused with the BGV ciphertext-component wire d1.
+  The proof's nine encoded elements are the NINE ENCODING-LAYER
+  ciphertexts {A, A_hat, ..., F}; that count is independent of the
+  arithmetic circuit's wire count (Stage A: 9 wires, Stage B: 181
+  wires -- both carry exactly nine proof elements).
+
+  Verification (lower case = Dsk-decoded proof value, d = H(tau)):
       a_hat == alpha_v * a        b_hat == alpha_w * b
       c_hat == alpha_y * c        d_hat == alpha_h * d
       f     == beta * (a + b + c)
