@@ -1350,3 +1350,273 @@ def test_benchmark_expected_product_matches_scalar_message(bgv, ring):
     ctp = bgv.encrypt(bgv.pk, 72)
     expected = bm._expected_product(ring, bgv, ct, ctp)
     assert expected[0] == (70 * 72) % bgv.p.t
+
+
+# ---------------------------------------------------------------------------
+# Session 9: regression tests for the benchmark ORCHESTRATION itself
+# (timer boundaries, shared inputs, diagnostic byte accounting).  No CRS
+# is rebuilt: the Stage B path is exercised through a stub server whose
+# response carries the same shape as the real one.
+# ---------------------------------------------------------------------------
+
+BENCH_Q = 72057594037928897
+BENCH_EVCQ = (1 << 20) + 51
+# one (a, c1) slot per coefficient: `a` is a ring element, `c1` a scalar
+BENCH_PROOF = {name: [[tuple([1 % BENCH_EVCQ] * N3), 2 % BENCH_EVCQ]]
+               * N3
+               for name in
+               ("A", "A_hat", "B", "B_hat", "C", "C_hat", "D", "D_hat",
+                "F")}
+
+
+_STUB_PAIR = None    # the fixed pair the stub server returns
+
+
+def _stub_pair():
+    """THE pair the stub server returns: one fixed ciphertext pair, so
+    a test can pass the very same object as the benchmark's reference
+    "direct" pair and still exercise the exact-identity check."""
+    return _STUB_PAIR
+
+
+class _FakeRing:
+    """Minimal stand-in for CiphertextRing: the benchmark reads .q and
+    .n off it and serializes/wire-formats coefficient tuples."""
+
+    def __init__(self, q, n):
+        self.q, self.n = q, n
+
+    def mul(self, a, b):
+        raise AssertionError("the stub path must not do ring work")
+
+    def lift_crt(self, coords):
+        return tuple(c % self.q for c in coords)
+
+
+class _StubStageBServer:
+    """Stage B server stub: one traced evaluation whose output shape
+    matches the real `response(with_trace=True)` contract."""
+
+    instances = []
+
+    def __init__(self, pk, ring, ct, ctp, evk):
+        self.ring, self.ct, self.ctp, self.evk = ring, ct, ctp, evk
+        self.traces = []
+        _StubStageBServer.instances.append(self)
+
+    def traced_evaluation(self):
+        raise AssertionError("the stub must not recompute the trace")
+
+    def response(self, with_trace=False):
+        # a pair the benchmark can actually decrypt: any encryption of
+        # the constant message under the fixture key
+        u = _stub_pair()
+        trace = {"u": u, "z": [[3] * len(u[0])] * 8}
+        self.traces.append(trace)
+        out = {"u": u, "z": trace["z"], "proof": BENCH_PROOF}
+        if with_trace:
+            out["trace"] = trace
+        return out
+
+    def wire_statement(self, trace):
+        return {0: tuple(trace["u"][0]), 1: tuple(trace["z"][0])}
+
+    def witness(self, trace):
+        return {}
+
+
+@pytest.fixture
+def bench_stack(ring, bgv, monkeypatch):
+    """A benchmark stack without any CRS: real BGV keys, a real Stage A
+    prover-free statement builder and stub Stage B server / client
+    acceptance, so the orchestration can be observed cheaply."""
+    import benchmark_stages as bm
+
+    evk = bgv.relin_key()
+    stub_ring = _FakeRing(bgv.p.q, bgv.p.n)
+    global _STUB_PAIR
+    _STUB_PAIR = bgv.encrypt(bgv.pk, 5040)
+    stack = SimpleNamespace(
+        bgv=bgv, evk=evk, ring=stub_ring,
+        sa_vk=None, sb_vk=None, sa_prover=None,
+        c_b=object(), sb_pk=None, timing={}, sizes={})
+    fake_circuit_id = "0123456789abcdef"
+
+    monkeypatch.setattr(bm.sbc, "StageBServer", _StubStageBServer)
+    monkeypatch.setattr(bm.sbc_client, "stage_b_circuit_id",
+                        lambda circuit: fake_circuit_id)
+
+    def parse(obj, r, expected_id=None, circuit=None):
+        assert expected_id == fake_circuit_id, \
+            "the benchmark must parse with its trusted circuit identity"
+        u = tuple(tuple(x) for x in obj["u"])
+        z = tuple(tuple(x) for x in obj["z"])
+        return u, z, obj["proof"]
+
+    def statement(r, ct, ctp, evk_, u, z):
+        return {"u": u, "z": z}
+
+    def open_and_verify(vkey, statement_, parsed_proof):
+        # the stub "verifier" records what it was asked to verify
+        open_and_verify.calls.append((statement_, parsed_proof))
+        return True
+
+    open_and_verify.calls = []
+    monkeypatch.setattr(bm.sbc_client, "parse_stage_b_response", parse)
+    monkeypatch.setattr(bm.sbc_client, "stage_b_statement", statement)
+    monkeypatch.setattr(bm, "session_open_and_verify", open_and_verify)
+
+    def _check_ok(bgv_, ring_, ct, ctp, decrypted, what, expected=None):
+        _check_ok.calls.append(what)
+        return tuple(expected) if expected is not None else ()
+
+    _check_ok.calls = []
+    monkeypatch.setattr(bm, "_check_decrypted", _check_ok)
+    return SimpleNamespace(stack=stack, ring=stub_ring, bgv=bgv,
+                           open_and_verify=open_and_verify,
+                           check_ok=_check_ok)
+
+
+def test_benchmark_online_window_closes_before_post_processing(
+        bench_stack):
+    """The outer online timer must stop immediately after the output
+    decryption: validation, noise measurement and size accounting all
+    happen after it, and the timer is never stopped late by the
+    caller."""
+    import benchmark_stages as bm
+
+    stack, ring = bench_stack.stack, bench_stack.ring
+    a_poly, b_poly, expected = bm.shared_inputs()
+    ct, ctp, _, _ = bm.fresh_pair(stack, ring, a_poly, b_poly)
+    events = []
+    res = bm.direct_once(stack, ring, ct, ctp, expected, events)
+    assert events == ["online_start", "online_stop"], \
+        "the direct path must open and close its own online window"
+    # the online figure is exactly the sum of the timed phases, so no
+    # post-processing time can be hidden inside it
+    assert res["online_s"] == pytest.approx(
+        res["evaluation_s"] + res["framing_s"] + res["client_parse_s"]
+        + res["client_stmt_s"] + res["decrypt_after_accept_s"])
+    # every path closes its window before any check runs: the stub
+    # validator only sees calls after "online_stop"
+    bench_stack.check_ok.calls.clear()
+    sb_events = []
+    res = bm.stage_b_once(stack, ring, ct, ctp, expected,
+                          direct_pair=_stub_pair(),
+                          events=sb_events)
+    events = sb_events
+    assert events == ["online_start", "online_stop"]
+    assert bench_stack.check_ok.calls == ["stage_b"]
+    assert res["online_s"] == pytest.approx(
+        res["server_s"] + res["framing_s"] + res["client_parse_s"]
+        + res["client_stmt_s"] + res["verify_s"]
+        + res["decrypt_after_accept_s"])
+
+
+def test_benchmark_validation_covers_all_n_coefficients(bgv, ring):
+    """A plaintext that differs in a NON-CONSTANT coefficient is
+    refused, and the fixed expected product has exactly one nonzero
+    coefficient."""
+    import benchmark_stages as bm
+
+    ct = bgv.encrypt(bgv.pk, 70)
+    ctp = bgv.encrypt(bgv.pk, 72)
+    good = [5040] + [0] * (ring.n - 1)
+    bm._check_decrypted(bgv, ring, ct, ctp, good, "fixed",
+                        bm.EXPECTED_PRODUCT)
+    assert bm.EXPECTED_PRODUCT == (5040,) + (0,) * (ring.n - 1)
+    with pytest.raises(bm.BenchmarkCheckError):
+        bm._check_decrypted(bgv, ring, ct, ctp,
+                            [5040] + [1] + [0] * (ring.n - 2), "fixed",
+                            bm.EXPECTED_PRODUCT)
+
+
+def test_benchmark_shared_inputs_identical_across_paths(bench_stack):
+    """All three paths measure the same operation: they encrypt the
+    SAME message vectors, and the direct and Stage B paths share one
+    input pair so their ciphertext outputs are comparable."""
+    import benchmark_stages as bm
+
+    stack, ring = bench_stack.stack, bench_stack.ring
+    a_poly, b_poly, expected = bm.shared_inputs()
+    assert a_poly == (70,) + (0,) * (ring.n - 1)
+    assert b_poly == (72,) + (0,) * (ring.n - 1)
+    assert expected == (5040,) + (0,) * (ring.n - 1)
+    # the independent oracle agrees with the fixed expected product on
+    # a fresh draw of the shared messages
+    ct, ctp, messages, prod = bm.fresh_pair(stack, ring, a_poly, b_poly)
+    assert messages == (a_poly, b_poly)
+    assert prod == expected
+    # Stage B runs exactly ONE traced evaluation per repetition
+    _StubStageBServer.instances.clear()
+    bm.stage_b_once(stack, ring, ct, ctp, expected,
+                    direct_pair=_stub_pair())
+    assert len(_StubStageBServer.instances) == 1
+    assert len(_StubStageBServer.instances[0].traces) == 1
+
+
+def test_benchmark_pair_identical_check_is_exact(bench_stack):
+    """The direct-vs-Stage B identity claim is checked coefficient by
+    coefficient and refuses any difference."""
+    import benchmark_stages as bm
+
+    n = bench_stack.ring.n
+    pair = (tuple([1] * n), tuple([2] * n))
+    bm._check_pair_identical(pair, (tuple([1] * n), tuple([2] * n)),
+                             "same")
+    with pytest.raises(bm.BenchmarkCheckError):
+        bm._check_pair_identical(pair, (tuple([1] * n),
+                                        tuple([3] * n)), "differs")
+
+
+def test_benchmark_diagnostic_bytes_come_from_the_same_response(
+        bench_stack, monkeypatch):
+    """The diagnostic total and its increment are both measured from
+    the SAME normal response, so the increment is exactly the
+    difference between the two serializations of that one response."""
+    import benchmark_stages as bm
+
+    stack, ring = bench_stack.stack, bench_stack.ring
+    ct, ctp, _, expected = bm.fresh_pair(stack, ring)
+
+    class _PayloadSpy:
+        """Captures the payload objects the benchmark serializes."""
+
+        def __init__(self, real_dumps):
+            self.seen = []
+            self._real = real_dumps
+
+        def __call__(self, obj, **kw):
+            self.seen.append(obj)
+            return self._real(obj, **kw)
+
+    spy = _PayloadSpy(json.dumps)
+    monkeypatch.setattr(bm.json, "dumps", spy)
+    res = bm.stage_b_once(stack, ring, ct, ctp, expected,
+                          with_diag_stmt=True,
+                          direct_pair=_stub_pair())
+    sizes = res["sizes"]
+    normal = sizes["response_bytes_json"]
+    diag = sizes["diagnostic_response_bytes_json"]
+    assert diag > normal, "the diagnostic response must be larger"
+    assert sizes["diagnostic_increment_bytes_json"] == diag - normal
+    # the diagnostic statement is extra traffic: the normal response
+    # must not carry it, and the increment must equal the diagnostic
+    # payload's own contribution
+    # exactly one payload carries the diagnostic statement, it is the
+    # normal payload plus that one field, and the reported normal figure
+    # is the size of the payload WITHOUT it (same response object)
+    diag_payloads = [p for p in spy.seen if "wire_statement" in p]
+    assert len(diag_payloads) == 1
+    diag_payload = diag_payloads[0]
+    normal_payload = {k: v for k, v in diag_payload.items()
+                      if k != "wire_statement"}
+    assert "wire_statement" not in normal_payload
+    assert diag - normal == len(json.dumps(diag_payload,
+                                           sort_keys=True).encode()) \
+        - len(json.dumps(normal_payload, sort_keys=True).encode())
+    assert normal == len(json.dumps(normal_payload,
+                                    sort_keys=True).encode())
+    # the diagnostic statement is diagnostic traffic only: the normal
+    # response never carries it
+    assert normal_payload.keys() == {"u", "z", "proof", "circuit_id"}

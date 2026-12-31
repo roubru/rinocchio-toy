@@ -409,8 +409,9 @@ m·m′ (mod q)`; the client decrypts by summing the shares mod `q`
 first, centering once, then reducing mod `t`. Stage B instead proves
 the *relinearized* ciphertext: a **pair** `(e₀, e₁)` plus **eight
 public digit vectors** (the 8-slot evaluation-key output decomposition;
-2,048 B raw fixed-width, 1,128–1,142 B measured as serialized JSON —
-the benchmark reports the JSON text, not raw buffers). The Stage B
+2,048 B raw fixed-width estimate, 1,124–1,148 B measured as serialized
+JSON in the benchmark — the benchmark reports the JSON text, not raw
+buffers). The Stage B
 circuit's public
 inputs include all eight digit vectors, so the statement covers exactly
 what the client receives.
@@ -424,8 +425,8 @@ canonical builder (`digit_bridge_circuit.digit_views`), so
 accepts two independent views and performs no digit division (this is
 the cross-check exercised in `test_stage_b.py`). Disclosure/communication
 cost: the eight digit vectors are **public inputs** (2,048 B raw
-fixed-width; measured serialized-JSON contribution in the benchmark
-total). They expose
+fixed-width estimate; measured serialized-JSON contribution of
+1,124–1,148 B in the benchmark total). They expose
 information equivalent to the raw `d₂` component — the setting is
 non-ZK, and `d₂` is a deterministic function of the public inputs.
 This bridge is a toy-specific design choice, not a paper mechanism.
@@ -448,11 +449,12 @@ Reproduce with:
 ```
 
 **Environment / methodology for the tables below** (all figures are
-one fresh run of that command; medians of 5 runs, one warm-up per path,
-n = 5 samples per measurement unless labeled otherwise):
+one fresh run of that command on the machine below; medians of 5 runs,
+one warm-up per path, n = 5 samples per measurement unless labeled
+otherwise):
 
-* Python 3.13.5 (`.venv`), Linux x86_64, Intel Core i7-4770 @ 3.40 GHz,
-  no Sage installed.
+* Python 3.13.5 (`.venv`), Linux 6.12 x86_64, Intel Core i7-4770 @ 3.40
+  GHz, no Sage installed.
 * Parameters: `t = 2¹⁶`, `q = 72057594037928897` (57-bit prime slightly
   above `2⁵⁶`, ≡ 1 mod 64), `n = 32`, `m = 57`, `Q = 2¹⁹⁰ + 51`,
   depth 3, σ = 1, inputs 70·72 = 5040.
@@ -460,54 +462,74 @@ n = 5 samples per measurement unless labeled otherwise):
   default 20261231) so CRS-dependent sizes are reproducible; every BGV
   key (sk/pk/evk) and every input encryption uses fresh **OS-backed**
   `secrets` draws and is *not* reproducible.
-* Comparability: one freshly encrypted input pair per repetition,
-  passed to all three paths (direct BGV, Stage A, Stage B) under the
-  same BGV sk/pk/evk. Input encryption is timed separately (not part of
-  server computation). The benchmark verified per repetition — with
-  explicit checks, never `assert` — that every decrypted plaintext
-  coefficient equals the independently expected negacyclic product, and
-  that direct BGV and Stage B produce **identical ciphertext pairs**
-  (all 5 reps: identical ✓).
-* Timing windows are **non-overlapping**: server evaluation,
-  witness/statement preparation, proof generation, response framing,
-  client statement prep, verification, decryption, then a separate
-  outer `time.perf_counter()` **end-to-end** wall interval per path.
-  End-to-end is measured independently and is *not* the sum of the
-  phase windows (framing between phases is deliberately excluded from
-  the windows, so the two disagree slightly by design). Stage B uses
-  one traced evaluation reused for both the response and the
-  diagnostics — the trace is never recomputed for timing.
+* Comparability: all three paths encrypt the **same shared message
+  vectors** (fresh ciphertext draws each), so the measured operation is
+  identical on every path. Within one repetition the direct and Stage B
+  paths additionally **share one drawn ciphertext pair**, because the
+  ciphertext-identity check between them is exact only for the same
+  ciphertext objects under the same evaluation key; Stage A draws its
+  own fresh pair of the same messages.
+* **Excluded from every figure**: interpreter startup, package imports,
+  offline setup, input encryption, request transport and network
+  latency, correctness checks, size accounting, noise measurement,
+  reporting and diagnostics. (Transport is *simulated in-process* by
+  serializing and consuming the response — no socket is opened.)
+* The **outer online window** per path opens immediately before that
+  path's per-query server work and closes immediately after its output
+  decryption (verify-before-decrypt order preserved). The window is
+  closed by the timed unit itself; no caller-side stop can leak
+  post-processing into it. Validation, size accounting, noise and
+  diagnostics all run strictly outside the window.
+* **Framing is symmetric**: on every path the window includes JSON
+  serialization *and* consumption (`json.loads`) of the response, and
+  proof conversion where a proof exists. Client acceptance is split
+  into *parse* (the existing nine-element proof parser for Stage A;
+  the real Stage B envelope parser with the client's own locally
+  trusted compiled-circuit identity, then the client statement built
+  from retained inputs and the **parsed** outputs) and *verify*
+  (session opening / proof verification) — disjoint windows, so the
+  combined client figure never double-counts. Stage B runs exactly one
+  traced evaluation per repetition, reused for the diagnostics.
+* Correctness (explicit checks, never `assert`): **every run —
+  warm-up and every measured repetition** — validates **all n = 32
+  coefficients** of the decrypted result against the fixed expected
+  product `(5040, 0, …, 0)` *and* the independent decryption oracle,
+  and direct BGV vs Stage B produce **identical ciphertext pairs** on
+  the same input pair and evaluation key (all 5 reps: identical ✓).
 
 Offline setup (once, reusable across all repetitions — **excluded**
 from online figures; each item a single measurement):
 
 | Item | Stage A | Stage B |
 |---|---|---|
-| circuit compile | 0.0010 s | 0.0104 s |
-| CRS generation | 0.1744 s | 53.03 s |
-| package serialization | 0.0874 s | 36.58 s |
+| circuit compile | 0.0008 s | 0.0092 s |
+| CRS generation | 0.1316 s | 45.02 s |
+| package serialization | 0.0489 s | 31.98 s |
 | proving package (serialized JSON) | 1,447,552 B | 95,909,084 B |
 | verification package (serialized JSON) | 6,101 B | 132,909 B |
 
 Shared online keys (single samples, sizes labeled with their actual
 representation): BGV evaluation key **4,096 B raw payload** (512
 coefficients across 8 slots, fixed-width; not JSON); BGV public key
-**512 B raw payload** (64 coefficients).
+**512 B raw payload** (64 coefficients). The eight Stage B digit
+vectors would occupy **2,048 B raw** fixed-width — a **RAW ESTIMATE**
+(`8·n·8`), not a measured transfer size.
 
-Online, per query (medians, n = 5; phase windows non-overlapping;
-Stage A splits witness + statement preparation into its own window):
+Online, per query (medians, n = 5; the phase windows are disjoint and
+their sum is the outer online window; Stage A splits witness +
+statement preparation into its own window):
 
 | Phase | Direct BGV | Stage A | Stage B |
 |---|---|---|---|
-| server evaluation | 0.0061 s | 0.0014 s | 1.5024 s¹ |
+| server evaluation | 0.0050 s | 0.0013 s | 1.2382 s¹ |
 | witness + statement prep (server) | — | 0.0002 s | (in ¹) |
-| proof generation | — | 0.0100 s | (in ¹) |
-| response framing (JSON) | 0.0001 s | 0.0027 s | 0.0021 s |
-| client statement prep + session opening | — | 0.0028 s | 0.1956 s |
-| verification | — | 0.0032 s | 0.0077 s |
-| *client stmt + verification* | — | *0.0070 s* | *0.2021 s* |
-| BGV decryption after acceptance | 0.0001 s | 0.0004 s | 0.0002 s |
-| **end-to-end wall (outer interval)** | **0.0069 s** | **0.0259 s** | **1.7116 s** |
+| proof generation | — | 0.0078 s | (in ¹) |
+| response framing (serialize + consume) | 0.0001 s | 0.0020 s | 0.0020 s |
+| client parse (JSON + parser + statement) | 0.0000 s | 0.0026 s | 0.0053 s |
+| verification (proof conversion + session) | — | 0.0084 s | 0.1723 s |
+| *combined client work (parse + stmt + verify)* | *0.0000 s* | *0.0115 s* | *0.1777 s* |
+| BGV decryption after acceptance | 0.0002 s | 0.0006 s | 0.0002 s |
+| **outer online window (server → decryption)** | **0.0054 s** | **0.0234 s** | **1.4141 s** |
 
 ¹ Stage B: one window around the traced evaluation *including* the
 server-side witness/statement build and proof generation
@@ -519,16 +541,21 @@ buffers**; ranges in parentheses):
 
 | Item | Direct BGV | Stage A | Stage B |
 |---|---|---|---|
-| proof bytes | — | 564,787 (564,705–564,793) | 564,783 (564,705–564,836) |
-| ciphertext output bytes | 1,207 (1,202–1,210) | 1,817 (1,810–1,819) | 1,207 (1,202–1,210) |
-| auxiliary digit-vector bytes | — | — | 1,132 (1,128–1,142)² |
-| total server response | 1,214 (1,209–1,217) | 566,617 (566,540–566,626) | 567,179 (567,103–567,246) |
-| optional diagnostic extra (`wire_statement`) | — | — | 587,549 B (single sample) |
+| proof bytes | — | 564,746 (564,686–564,876) | 564,756 (564,693–564,781) |
+| ciphertext output bytes | 1,211 (1,208–1,214) | 1,813 (1,806–1,816) | 1,211 (1,208–1,214) |
+| auxiliary digit-vector bytes | — | — | 1,140 (1,124–1,148)² |
+| total server response | 1,218 (1,215–1,221) | 566,580 (566,510–566,707) | 567,152 (567,111–567,191) |
+| diagnostic response total (with `wire_statement`) | — | — | 587,399 B (single sample)³ |
+| diagnostic increment over that normal response | — | — | 20,299 B (single sample) |
 
 ² raw fixed-width the eight digit vectors would occupy is 8·32·8 =
-2,048 B; the 1,128–1,142 B figure is the **measured** serialized-JSON
-contribution, which is smaller because JSON text compresses zeros and
-short decimal strings.
+2,048 B (a **raw estimate**); the 1,124–1,148 B figure is the
+**measured** serialized-JSON contribution, which is smaller because
+JSON text compresses zeros and short decimal strings.
+
+³ The diagnostic total and its increment are both measured from the
+**same** diagnostic response object; the `wire_statement` field is
+diagnostic traffic and is never counted as normal traffic.
 
 Circuit metrics: Stage A — 4 gates, 9 wires (8 public, 1 intermediate),
 T-degree 4, H-degree bound 2, observed 2. Stage B — 146 gates, 181 wires
@@ -536,10 +563,11 @@ T-degree 4, H-degree bound 2, observed 2. Stage B — 146 gates, 181 wires
 observed 144. Observed degrees measured as the top nonzero quotient
 coefficient index (`--diagnostics`, untimed).
 
-Noise measured: max |centered coefficient| of the decrypted ciphertext
-is the **centered inner product `t·E + m`** — message *plus* noise,
-centered once mod `q` (not a pure-error quantity): direct BGV
-6.9·10¹³, Stage B 6.9·10¹³ — both far below `q/2 ≈ 3.6·10¹⁶`.
+Noise measured (medians over the 5 reps): max |centered coefficient| of
+the decrypted ciphertext is the **centered inner product `t·E + m`** —
+message *plus* noise, centered once mod `q` (not a pure-error
+quantity): direct BGV 7.1·10¹³ (3.8·10¹³–9.0·10¹³), Stage B 7.1·10¹³
+(3.8·10¹³–9.0·10¹³) — both far below `q/2 ≈ 3.6·10¹⁶`.
 
 **Interpretation.**
 
@@ -552,29 +580,39 @@ centered once mod `q` (not a pure-error quantity): direct BGV
   public-eval session calls; Stage B: 288/32/4,512) and the
   verification key scales with the circuit (6.1 KB vs 132.9 KB).
 * **Offline setup and reusable material.** CRS generation +
-  serialization dominate: ~0.26 s for Stage A vs ~89.6 s for Stage B
+  serialization dominate: ~0.18 s for Stage A vs ~77.0 s for Stage B
   (~96 MB proving package). Once generated, the packages are reusable
   across arbitrarily many queries.
-* **Online proving costs.** Stage A's online proving is ~10 ms
-  (proof generation) plus ~1.4 ms tensor evaluation. Stage B's traced
-  relinearization evaluation is ~1.5 s — the dominant online cost.
+* **Online proving costs.** Stage A's online proving is ~8 ms
+  (proof generation) plus ~1.3 ms tensor evaluation. Stage B's traced
+  relinearization evaluation is ~1.24 s — the dominant online cost.
 * **Public statement construction vs proof verification.** For Stage
-  B the client's statement preparation + session opening (~0.20 s)
-  dwarfs the actual proof verification (~0.008 s); for Stage A both are
-  milliseconds. Verification cost tracks the statement/wire structure,
-  not the proof length.
+  B the client's statement construction + session opening/verification
+  (~0.18 s combined) dwarfs the actual proof verification for Stage A
+  (~0.012 s combined) — and for Stage B most of that combined figure
+  (~0.17 s) is the verification itself; for Stage A parsing dominates.
+  Verification cost tracks the statement/wire structure, not the proof
+  length.
 * **Direct BGV vs verified computation.** Verified computation costs
-  roughly 4× (Stage A) to ~250× (Stage B) the wall time of the same
-  multiplication done directly, and ~470–570× the response bytes.
+  roughly 4.3× (Stage A) to ~262× (Stage B) the outer online window of
+  the same multiplication done directly, and ~465× (Stage A) to
+  ~466× (Stage B) the response bytes.
 * **Auxiliary-data communication overhead.** The relinearization
   proof's extra public digit vectors add ~1.1 KB of JSON — under 0.2%
   of the response, which is already proof-dominated.
 
-Correctness (untimed): all 5 repetitions of all three paths decrypt
-5040 with every plaintext coefficient validated against the
-independent expected product; direct BGV and Stage B ciphertext pairs
-identical per rep; Stage B responses accepted through the real client
-parser with the locally trusted compiled-circuit identity.
+Correctness (untimed, outside every online window): every run — one
+warm-up plus all 5 repetitions of all three paths — validates **all 32
+plaintext coefficients** against the fixed expected product
+`(5040, 0, …, 0)` *and* the independent decryption oracle; direct BGV
+and Stage B ciphertext pairs are identical per rep (same input pair,
+same evaluation key); Stage B responses are accepted through the real
+client envelope parser with the locally trusted compiled-circuit
+identity. The benchmark's orchestration itself (timer closure,
+all-n validation, shared inputs, pair identity, diagnostic byte
+difference) is covered by cheap regression tests in
+[test_stage_b_integration.py](test_stage_b_integration.py) using fake
+clocks and stub servers — no elapsed-time thresholds.
 
 Test status: see the session status file for the latest regression
 counts. Demos 2–4 run on this Sage-less machine; Demo 1 requires Sage
