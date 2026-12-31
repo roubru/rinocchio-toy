@@ -120,8 +120,15 @@ only the tiny honest witness image there.
 """
 
 import os
+import sys
 
-from sage.all import *
+try:
+    from sage.all import *  # noqa: F401,F403
+    SAGE_AVAILABLE = True
+except ImportError:
+    # Sage-less machine: Demo 1 (GR(2^8,2)) is unavailable;
+    # Demos 2-4 (BGV, cardiac Stage A, VC) are pure Python.
+    SAGE_AVAILABLE = False
 # `random` must NOT be shadowable by Sage's global namespace (sage.all
 # exports a `random` function), so the stdlib module is aliased.
 import random as pyrandom
@@ -129,456 +136,460 @@ import random as pyrandom
 from encoding_regev import RegevParams, RegevEncoding
 from encoding_bgv import BGVParams, BGVEncryption
 
-# ---------------------------------------------------------------------------
-# GR(2^8, 2) = (Z/256)[t]/(t^2+t+1)
-_Ring256 = Zmod(2**8)
-_TPoly = PolynomialRing(_Ring256, 't')
-_t = _TPoly.gen()
-_GR = _TPoly.quotient(_t**2 + _t + 1, 't')
-_tbar = _GR.gen()
+if SAGE_AVAILABLE:
+    # Demo 1 + the Fig. 2 prover/verifier/adversary: all GR(2^8,2)
+    # machinery.  On a Sage-less machine these names do not exist
+    # and run_demo() exits early with a clear message.
+    # ---------------------------------------------------------------------------
+    # GR(2^8, 2) = (Z/256)[t]/(t^2+t+1)
+    _Ring256 = Zmod(2**8)
+    _TPoly = PolynomialRing(_Ring256, 't')
+    _t = _TPoly.gen()
+    _GR = _TPoly.quotient(_t**2 + _t + 1, 't')
+    _tbar = _GR.gen()
 
-_XPoly = PolynomialRing(_GR, 'X')
-_X = _XPoly.gen()
+    _XPoly = PolynomialRing(_GR, 'X')
+    _X = _XPoly.gen()
 
-GATE_POINTS = [_GR(0), 1 + _tbar]           # {0, 1+t}
-VPOLY = _X**2 - (1 + _tbar) * _X            # V(X) = X^2 - (1+t)X
+    GATE_POINTS = [_GR(0), 1 + _tbar]           # {0, 1+t}
+    VPOLY = _X**2 - (1 + _tbar) * _X            # V(X) = X^2 - (1+t)X
 
-I_IO = {0, 1, 2, 6}
-I_MID = {3, 4, 5}
+    I_IO = {0, 1, 2, 6}
+    I_MID = {3, 4, 5}
 
-# wire selector coefficient tables, rinocchio.py convention: coeffs (c0, c1)
-# mean c0*sigma_0 + c1*sigma_1 for the Lagrange basis sigma_g at the gate
-# points.  A wire polynomial is sum_g coeffs[g] * sigma_g(X).
-L_IN = {0: (0, 0), 1: (0, 1), 2: (1, 0), 3: (0, 0), 4: (0, 0), 5: (0, 1), 6: (0, 0)}
-R_IN = {0: (2, 1), 1: (0, 0), 2: (0, 0), 3: (0, 0), 4: (0, 0), 5: (0, 0), 6: (0, 0)}
-O_OUT = {0: (0, 0), 1: (0, 0), 2: (0, 0), 3: (0, 0), 4: (0, 0), 5: (1, 0), 6: (0, 1)}
-WIRE_TABLES = {"L": L_IN, "R": R_IN, "O": O_OUT}
-
-
-def _sigma():
-    return {
-        g: prod(_X - GATE_POINTS[j] for j in range(2) if j != g)
-         / prod(GATE_POINTS[g] - GATE_POINTS[j] for j in range(2) if j != g)
-        for g in range(2)
-    }
+    # wire selector coefficient tables, rinocchio.py convention: coeffs (c0, c1)
+    # mean c0*sigma_0 + c1*sigma_1 for the Lagrange basis sigma_g at the gate
+    # points.  A wire polynomial is sum_g coeffs[g] * sigma_g(X).
+    L_IN = {0: (0, 0), 1: (0, 1), 2: (1, 0), 3: (0, 0), 4: (0, 0), 5: (0, 1), 6: (0, 0)}
+    R_IN = {0: (2, 1), 1: (0, 0), 2: (0, 0), 3: (0, 0), 4: (0, 0), 5: (0, 0), 6: (0, 0)}
+    O_OUT = {0: (0, 0), 1: (0, 0), 2: (0, 0), 3: (0, 0), 4: (0, 0), 5: (1, 0), 6: (0, 1)}
+    WIRE_TABLES = {"L": L_IN, "R": R_IN, "O": O_OUT}
 
 
-_SIGMA = _sigma()
+    def _sigma():
+        return {
+            g: prod(_X - GATE_POINTS[j] for j in range(2) if j != g)
+             / prod(GATE_POINTS[g] - GATE_POINTS[j] for j in range(2) if j != g)
+            for g in range(2)
+        }
 
 
-def _wire_poly(table, k):
-    return sum(c * _SIGMA[g] for g, c in enumerate(table[k]))
+    _SIGMA = _sigma()
 
 
-SELECTORS = {(side, k): _wire_poly(table, k)
-             for side, table in WIRE_TABLES.items() for k in table}
+    def _wire_poly(table, k):
+        return sum(c * _SIGMA[g] for g, c in enumerate(table[k]))
 
 
-def is_unit(x):
-    """Unit test for GR(2^8,2): both Z/256 coefficients odd."""
-    return all(int(c) % 2 == 1 for c in x)
+    SELECTORS = {(side, k): _wire_poly(table, k)
+                 for side, table in WIRE_TABLES.items() for k in table}
 
 
-def ring_coeffs(x):
-    cs = [int(c) for c in x]
-    return (cs[0] % 256, (cs[1] if len(cs) > 1 else 0) % 256)
+    def is_unit(x):
+        """Unit test for GR(2^8,2): both Z/256 coefficients odd."""
+        return all(int(c) % 2 == 1 for c in x)
 
 
-def ring_from_pair(pair):
-    return _GR((pair[0] % 256, pair[1] % 256))
+    def ring_coeffs(x):
+        cs = [int(c) for c in x]
+        return (cs[0] % 256, (cs[1] if len(cs) > 1 else 0) % 256)
 
 
-def _poly_coeffs(f, n=3):
-    """The low n coefficients of a GR(2^8,2)[X] polynomial (low to high)."""
-    cs = [ring_coeffs(c) for c in f]
-    return (cs + [(0, 0)] * n)[:n]
+    def ring_from_pair(pair):
+        return _GR((pair[0] % 256, pair[1] % 256))
 
 
-def _random_unit(rng):
-    while True:
-        x = _GR((rng.randrange(256), rng.randrange(256)))
-        if is_unit(x):
-            return x
+    def _poly_coeffs(f, n=3):
+        """The low n coefficients of a GR(2^8,2)[X] polynomial (low to high)."""
+        cs = [ring_coeffs(c) for c in f]
+        return (cs + [(0, 0)] * n)[:n]
 
 
-# ---------------------------------------------------------------------------
-# Witness construction (programmatic): solve p mod V == 0 coefficientwise.
-#
-# p(X) = (L_io + sum_k w_k Lk)(R_io) - (O_io + sum_k w_k Ok); only wire 5
-# has nonzero mid selectors here, so a witness is a single ring element w5
-# (w3 = w4 = 0).  With p = p0 + p1 X + p2 X^2 and X^2 = (1+t)X mod V, the
-# divisibility condition is p0 = 0 and p1 + (1+t) p2 = 0.
-
-def find_witness(u):
-    L_io = sum(SELECTORS[("L", k)] * u[k] for k in sorted(I_IO))
-    R_io = sum(SELECTORS[("R", k)] * u[k] for k in sorted(I_IO))
-    O_io = sum(SELECTORS[("O", k)] * u[k] for k in sorted(I_IO))
-    L5, O5 = SELECTORS[("L", 5)], SELECTORS[("O", 5)]
-    for a in range(256):
-        for b in range(256):
-            w5 = _GR((a, b))
-            p = (L_io + w5 * L5) * R_io - (O_io + w5 * O5)
-            c = (list(p) + [_GR(0)] * 3)[:3]
-            if c[0] == 0 and c[1] + (1 + _tbar) * c[2] == 0:
-                return {3: _GR(0), 4: _GR(0), 5: w5}, p
-    raise RuntimeError("no witness exists for this public input")
+    def _random_unit(rng):
+        while True:
+            x = _GR((rng.randrange(256), rng.randrange(256)))
+            if is_unit(x):
+                return x
 
 
-# ---------------------------------------------------------------------------
-# Eval: the l-linear homomorphism on ciphertexts (the ONLY prover tool).
-# A ciphertext is (a-vector in Z_Q^n, c1 in Z_Q).
+    # ---------------------------------------------------------------------------
+    # Witness construction (programmatic): solve p mod V == 0 coefficientwise.
+    #
+    # p(X) = (L_io + sum_k w_k Lk)(R_io) - (O_io + sum_k w_k Ok); only wire 5
+    # has nonzero mid selectors here, so a witness is a single ring element w5
+    # (w3 = w4 = 0).  With p = p0 + p1 X + p2 X^2 and X^2 = (1+t)X mod V, the
+    # divisibility condition is p0 = 0 and p1 + (1+t) p2 = 0.
 
-def input_col_slots(k, vs):
-    """Slot index the CRS carries input-wire k's ciphertext pair on.
-
-    Inputs share the circuit's slots by side: the four L wires occupy
-    slot 0 (the blinded L wire rides slot 1 of the same pair), the four
-    R wires slot 1 (with the blinded R wire on slot 0), and the two O
-    wires slots 0/1 with the blinded O wire on the other slot.  A slot
-    is a ciphertext over Z_Q whose plaintext is a Z_256 coefficient, so
-    a wire's two GR coefficients live on the two slots of its pair."""
-    if ("L", k) in SELECTORS:
-        return ("bl", 0)
-    if ("R", k) in SELECTORS:
-        return ("br", 1)
-    return ("bo", k % 2)
-
-
-def _eval_linear(encs, coeffs, Q):
-    """sum_i coeffs[i] * E_i  (componentwise Z_Q-linear combination).
-
-    Coefficients may be negative (they come from GR multiplication
-    matrices); they are kept as SIGNED integers and all reductions mod Q
-    happen at the very end.  Reducing per-term would wrap each term's
-    (negative) noise contribution separately and can flip the decoded
-    plaintext by one: the accumulated inner value must be allowed to live
-    in (-Q, Q) so that the final `mod Q` is the unique representative
-    within Q/2 of the true sum q*E + m."""
-    acc_a = None
-    acc_c1 = 0
-    for ct, c in zip(encs, coeffs):
-        a, c1 = ct          # flat LWE ciphertext (a-vector, c1)
-        if acc_a is None:
-            acc_a = [c * ai for ai in a]
-        else:
-            acc_a = [x + c * y for x, y in zip(acc_a, a)]
-        acc_c1 = acc_c1 + c * c1
-    return (tuple(x % Q for x in acc_a), acc_c1 % Q)
+    def find_witness(u):
+        L_io = sum(SELECTORS[("L", k)] * u[k] for k in sorted(I_IO))
+        R_io = sum(SELECTORS[("R", k)] * u[k] for k in sorted(I_IO))
+        O_io = sum(SELECTORS[("O", k)] * u[k] for k in sorted(I_IO))
+        L5, O5 = SELECTORS[("L", 5)], SELECTORS[("O", 5)]
+        for a in range(256):
+            for b in range(256):
+                w5 = _GR((a, b))
+                p = (L_io + w5 * L5) * R_io - (O_io + w5 * O5)
+                c = (list(p) + [_GR(0)] * 3)[:3]
+                if c[0] == 0 and c[1] + (1 + _tbar) * c[2] == 0:
+                    return {3: _GR(0), 4: _GR(0), 5: w5}, p
+        raise RuntimeError("no witness exists for this public input")
 
 
-def _eval_slots(pairs, coefs, Q):
-    """Linear combination over a list of (enc_c0, enc_c1) column pairs.
-    `coefs` is indexed by COLUMN: each column's pair contributes its own
-    coefficient to BOTH slots (slot 0 with the column's coefficient, slot 1
-    likewise), since a ring-element column is (E(c0), E(c1)) and the linear
-    combination sum_i z_i * col_i acts coefficientwise: E(sum z_i c0_i),
-    E(sum z_i c1_i)."""
-    e0 = _eval_linear([sl[0] for sl in pairs], coefs, Q)
-    e1 = _eval_linear([sl[1] for sl in pairs], coefs, Q)
-    return (e0, e1)
+    # ---------------------------------------------------------------------------
+    # Eval: the l-linear homomorphism on ciphertexts (the ONLY prover tool).
+    # A ciphertext is (a-vector in Z_Q^n, c1 in Z_Q).
+
+    def input_col_slots(k, vs):
+        """Slot index the CRS carries input-wire k's ciphertext pair on.
+
+        Inputs share the circuit's slots by side: the four L wires occupy
+        slot 0 (the blinded L wire rides slot 1 of the same pair), the four
+        R wires slot 1 (with the blinded R wire on slot 0), and the two O
+        wires slots 0/1 with the blinded O wire on the other slot.  A slot
+        is a ciphertext over Z_Q whose plaintext is a Z_256 coefficient, so
+        a wire's two GR coefficients live on the two slots of its pair."""
+        if ("L", k) in SELECTORS:
+            return ("bl", 0)
+        if ("R", k) in SELECTORS:
+            return ("br", 1)
+        return ("bo", k % 2)
 
 
-def _ring_mult(col, w0, w1, Q):
-    """Eval-combine ONE ring-element ciphertext column pair (E(c0), E(c1))
-    into an encoding of w * m, where w = w0 + w1*t is a PLAIN ring element
-    and m is the column's (hidden) plaintext.  Multiplication by w is
-    Z_256-bilinear on coefficient pairs, and with t^2 = -1 - t:
+    def _eval_linear(encs, coeffs, Q):
+        """sum_i coeffs[i] * E_i  (componentwise Z_Q-linear combination).
 
-        w * (b0 + b1 t) = (w0 b0 - w1 b1) + (w1 b0 + (w0 - w1) b1) t.
-
-    So slot 0 of the result is the Z_Q-linear combination
-    w0*E(b0) + (-w1)*E(b1) and slot 1 is w1*E(b0) + (w0-w1)*E(b1):
-    still a single componentwise linear homomorphism application."""
-    e0, e1 = col
-    c0 = _eval_linear([e0, e1], [w0 % Q, (-w1) % Q], Q)
-    c1 = _eval_linear([e0, e1], [w1 % Q, (w0 - w1) % Q], Q)
-    return (c0, c1)
-
-
-def _ring_poly_mult(pairs, coeffs, Q):
-    """Eval-combine ring-element columns (e0_i, e1_i) against PLAIN GR
-    coefficients h_i = (h_i0, h_i1) to encode sum_i h_i * m_i, where m_i is
-    the hidden plaintext of column i.  Each product h_i * m_i is evaluated
-    through the GR multiplication matrix (t^2 = -1 - t) as a per-slot
-    Z_Q-linear combination, so the whole thing is still one componentwise
-    linear homomorphism application."""
-    acc0, acc1 = [], []
-    for col, hi in zip(pairs, coeffs):
-        h0, h1 = hi
-        acc0 += [col[0], h0, col[1], (-h1)]
-        acc1 += [col[0], h1, col[1], (h0 - h1)]
-    e0 = _eval_linear([acc0[i] for i in range(0, len(acc0), 2)],
-                      [acc0[i] for i in range(1, len(acc0), 2)], Q)
-    e1 = _eval_linear([acc1[i] for i in range(0, len(acc1), 2)],
-                      [acc1[i] for i in range(1, len(acc1), 2)], Q)
-    return (e0, e1)
+        Coefficients may be negative (they come from GR multiplication
+        matrices); they are kept as SIGNED integers and all reductions mod Q
+        happen at the very end.  Reducing per-term would wrap each term's
+        (negative) noise contribution separately and can flip the decoded
+        plaintext by one: the accumulated inner value must be allowed to live
+        in (-Q, Q) so that the final `mod Q` is the unique representative
+        within Q/2 of the true sum q*E + m."""
+        acc_a = None
+        acc_c1 = 0
+        for ct, c in zip(encs, coeffs):
+            a, c1 = ct          # flat LWE ciphertext (a-vector, c1)
+            if acc_a is None:
+                acc_a = [c * ai for ai in a]
+            else:
+                acc_a = [x + c * y for x, y in zip(acc_a, a)]
+            acc_c1 = acc_c1 + c * c1
+        return (tuple(x % Q for x in acc_a), acc_c1 % Q)
 
 
-# ---------------------------------------------------------------------------
-# Verifier setup: generates sk, the secret CRS point s, the blinding units
-# and the CRS ciphertext columns.  Everything in VerifierSecret is
-# verifier-only and is NEVER handed to the prover or the adversary.
-
-class VerifierSecret:
-    pass
-
-
-def verifier_setup(rng, params):
-    # the SAME rng drives sk, the setup units and every Esk, so an entire
-    # demo run (setup, honest proof, all forgery attempts) is reproducible
-    # from a single seed.
-    enc = RegevEncoding(params, rng=rng)
-    enc.gen()                                    # sk <- Z_q^n (verifier only)
-
-    s = _random_unit(rng)                        # fresh SECRET CRS point
-    vs = VerifierSecret()
-    vs.enc = enc
-    vs.s = s
-    vs.r_v = _random_unit(rng)                   # L-mid blinding unit
-    vs.r_w = _random_unit(rng)                   # R-mid blinding unit
-    # REQUIRED: r_y = r_v * r_w (product of units is a unit).  The core
-    # QRP identity only closes when the O-mid blinding equals the product
-    # of the other two (exactly rinocchio.py's blind_o = blind_l*blind_r);
-    # an independent r_y makes A*B - C fail against r_v r_w V D.
-    vs.r_y = vs.r_v * vs.r_w
-    vs.alpha_v = _random_unit(rng)
-    vs.alpha_w = _random_unit(rng)
-    vs.alpha_y = _random_unit(rng)
-    vs.alpha_s = _random_unit(rng)               # for the s-power columns
-    vs.beta = _random_unit(rng)
-
-    # mid selector values at the secret point s
-    vs.L5 = SELECTORS[("L", 5)](s)
-    vs.O5 = SELECTORS[("O", 5)](s)
-    vs.Rmid = [SELECTORS[("R", k)](s) for k in sorted(I_MID)]
-
-    # plain blinded mid columns (one ring element per mid wire)
-    vs.blind_l = [vs.r_v * vs.L5]
-    vs.blind_r = [vs.r_w * v for v in vs.Rmid]
-    vs.blind_o = [vs.r_y * vs.O5]
-    vs.beta_sum = [b1 + b2 + b3 for b1, b2, b3 in zip(
-        [vs.beta * v for v in vs.blind_l],
-        [vs.beta * v for v in vs.blind_r],
-        [vs.beta * v for v in vs.blind_o])]
-
-    def er(x):
-        c0, c1 = ring_coeffs(x)
-        return enc.encode_pair(c0, c1)
-
-    cols = {
-        "one":   er(_GR(1)),
-        "s":     er(s),
-        "s2":    er(s * s),
-        "a_one": er(vs.alpha_s * _GR(1)),
-        "a_s":   er(vs.alpha_s * s),
-        "a_s2":  er(vs.alpha_s * s * s),
-        "bl_0":  er(vs.blind_l[0]),
-        "br_0":  er(vs.blind_r[0]),
-        "bo_0":  er(vs.blind_o[0]),
-        "abl_0": er(vs.alpha_v * vs.blind_l[0]),
-        "abr_0": er(vs.alpha_w * vs.blind_r[0]),
-        "abo_0": er(vs.alpha_y * vs.blind_o[0]),
-        "beta_0": er(vs.beta_sum[0]),
-    }
-    return vs, cols
+    def _eval_slots(pairs, coefs, Q):
+        """Linear combination over a list of (enc_c0, enc_c1) column pairs.
+        `coefs` is indexed by COLUMN: each column's pair contributes its own
+        coefficient to BOTH slots (slot 0 with the column's coefficient, slot 1
+        likewise), since a ring-element column is (E(c0), E(c1)) and the linear
+        combination sum_i z_i * col_i acts coefficientwise: E(sum z_i c0_i),
+        E(sum z_i c1_i)."""
+        e0 = _eval_linear([sl[0] for sl in pairs], coefs, Q)
+        e1 = _eval_linear([sl[1] for sl in pairs], coefs, Q)
+        return (e0, e1)
 
 
-# ---------------------------------------------------------------------------
-# PROVER: capability = CRS + Eval.  No sk, no Esk.
+    def _ring_mult(col, w0, w1, Q):
+        """Eval-combine ONE ring-element ciphertext column pair (E(c0), E(c1))
+        into an encoding of w * m, where w = w0 + w1*t is a PLAIN ring element
+        and m is the column's (hidden) plaintext.  Multiplication by w is
+        Z_256-bilinear on coefficient pairs, and with t^2 = -1 - t:
 
-class Prover:
-    def __init__(self, cols, Q):
-        self.cols = cols
-        self.Q = Q
+            w * (b0 + b1 t) = (w0 b0 - w1 b1) + (w1 b0 + (w0 - w1) b1) t.
 
-    def build_proof(self, u, w, p):
-        h, r = divmod(p, VPOLY)
-        if r != 0:
-            raise ValueError("witness does not satisfy the circuit")
-        # h in GR(2^8,2)[X] as pairs of Z_256 coefficients: h = sum_i
-        # (h_i0 + h_i1 t) X^i.  The s-power columns hold encodings of
-        # 1, s, s^2, so the plain coefficients are applied through the GR
-        # multiplication matrix (_ring_poly_mult below).
-        h_coeffs = [tuple(pair) for pair in _poly_coeffs(h, 3)]
-        if any(c != 0 for pair in h_coeffs[3:] for c in pair):
-            raise ValueError("quotient degree beyond CRS s-powers")
-        # Normalize plain quotient coefficients to least-absolute residues
-        # in Z_256: a ciphertext carries q*e + m with e in [0, q), so the
-        # inner value of h(s) is sum_i h_i*(q*e_i + m_i); using h_i = 250
-        # instead of -6 (same residue mod q) inflates the noise by ~40x and
-        # can push the true sum past the Q/2 window where the final mod Q
-        # resolves to the wrong plaintext representative (off-by-one decode).
-        # Small signed representatives keep |noise| ~ 1e5 << Q/2.
-        h_coeffs = [(c + 128) % 256 - 128 for pair in h_coeffs for c in pair]
-        h_coeffs = [(h_coeffs[i], h_coeffs[i + 1]) for i in range(0, len(h_coeffs), 2)]
-
-        # witness coefficient on the blinded mid columns: in this toy the
-        # mid selectors vanish except for wire 5, whose column carries the
-        # two Z_256 coefficients of w5 (w3 = w4 = 0 contribute nothing).
-        coef = list(ring_coeffs(w[5]))
-        A = _eval_slots([self.cols["bl_0"]], coef, self.Q)
-        B = _eval_slots([self.cols["br_0"]], coef, self.Q)
-        C = _eval_slots([self.cols["bo_0"]], coef, self.Q)
-        A_hat = _eval_slots([self.cols["abl_0"]], coef, self.Q)
-        B_hat = _eval_slots([self.cols["abr_0"]], coef, self.Q)
-        C_hat = _eval_slots([self.cols["abo_0"]], coef, self.Q)
-
-        # D = h(s), D_hat = alpha_s h(s): h on the s-power columns.
-        D = _ring_poly_mult([self.cols["one"], self.cols["s"],
-                             self.cols["s2"]], h_coeffs, self.Q)
-        D_hat = _ring_poly_mult([self.cols["a_one"], self.cols["a_s"],
-                                 self.cols["a_s2"]], h_coeffs, self.Q)
-
-        # F = beta * (L+R+O)(s): the beta_sum column with witness weights.
-        F = _eval_slots([self.cols["beta_0"]], coef, self.Q)
-
-        return {"A": A, "A_hat": A_hat, "B": B, "B_hat": B_hat, "C": C,
-                "C_hat": C_hat, "D": D, "D_hat": D_hat, "F": F}
+        So slot 0 of the result is the Z_Q-linear combination
+        w0*E(b0) + (-w1)*E(b1) and slot 1 is w1*E(b0) + (w0-w1)*E(b1):
+        still a single componentwise linear homomorphism application."""
+        e0, e1 = col
+        c0 = _eval_linear([e0, e1], [w0 % Q, (-w1) % Q], Q)
+        c1 = _eval_linear([e0, e1], [w1 % Q, (w0 - w1) % Q], Q)
+        return (c0, c1)
 
 
-# ---------------------------------------------------------------------------
-# VERIFIER sk-oracles: the two Dsk interfaces of Def. 6 / Sec. 7.2.
-# These are the ONLY places sk is used.
+    def _ring_poly_mult(pairs, coeffs, Q):
+        """Eval-combine ring-element columns (e0_i, e1_i) against PLAIN GR
+        coefficients h_i = (h_i0, h_i1) to encode sum_i h_i * m_i, where m_i is
+        the hidden plaintext of column i.  Each product h_i * m_i is evaluated
+        through the GR multiplication matrix (t^2 = -1 - t) as a per-slot
+        Z_Q-linear combination, so the whole thing is still one componentwise
+        linear homomorphism application."""
+        acc0, acc1 = [], []
+        for col, hi in zip(pairs, coeffs):
+            h0, h1 = hi
+            acc0 += [col[0], h0, col[1], (-h1)]
+            acc1 += [col[0], h1, col[1], (h0 - h1)]
+        e0 = _eval_linear([acc0[i] for i in range(0, len(acc0), 2)],
+                          [acc0[i] for i in range(1, len(acc0), 2)], Q)
+        e1 = _eval_linear([acc1[i] for i in range(0, len(acc1), 2)],
+                          [acc1[i] for i in range(1, len(acc1), 2)], Q)
+        return (e0, e1)
 
-def dsk_image_verify(vs, proof_pairs):
-    """Image-verification oracle (Dsk): every proof ciphertext must be a
-    valid ciphertext (syntactic image check)."""
-    enc = vs.enc
-    for (e0, e1) in proof_pairs.values():
-        if not (enc.is_valid_encoding(e0) and enc.is_valid_encoding(e1)):
+
+    # ---------------------------------------------------------------------------
+    # Verifier setup: generates sk, the secret CRS point s, the blinding units
+    # and the CRS ciphertext columns.  Everything in VerifierSecret is
+    # verifier-only and is NEVER handed to the prover or the adversary.
+
+    class VerifierSecret:
+        pass
+
+
+    def verifier_setup(rng, params):
+        # the SAME rng drives sk, the setup units and every Esk, so an entire
+        # demo run (setup, honest proof, all forgery attempts) is reproducible
+        # from a single seed.
+        enc = RegevEncoding(params, rng=rng)
+        enc.gen()                                    # sk <- Z_q^n (verifier only)
+
+        s = _random_unit(rng)                        # fresh SECRET CRS point
+        vs = VerifierSecret()
+        vs.enc = enc
+        vs.s = s
+        vs.r_v = _random_unit(rng)                   # L-mid blinding unit
+        vs.r_w = _random_unit(rng)                   # R-mid blinding unit
+        # REQUIRED: r_y = r_v * r_w (product of units is a unit).  The core
+        # QRP identity only closes when the O-mid blinding equals the product
+        # of the other two (exactly rinocchio.py's blind_o = blind_l*blind_r);
+        # an independent r_y makes A*B - C fail against r_v r_w V D.
+        vs.r_y = vs.r_v * vs.r_w
+        vs.alpha_v = _random_unit(rng)
+        vs.alpha_w = _random_unit(rng)
+        vs.alpha_y = _random_unit(rng)
+        vs.alpha_s = _random_unit(rng)               # for the s-power columns
+        vs.beta = _random_unit(rng)
+
+        # mid selector values at the secret point s
+        vs.L5 = SELECTORS[("L", 5)](s)
+        vs.O5 = SELECTORS[("O", 5)](s)
+        vs.Rmid = [SELECTORS[("R", k)](s) for k in sorted(I_MID)]
+
+        # plain blinded mid columns (one ring element per mid wire)
+        vs.blind_l = [vs.r_v * vs.L5]
+        vs.blind_r = [vs.r_w * v for v in vs.Rmid]
+        vs.blind_o = [vs.r_y * vs.O5]
+        vs.beta_sum = [b1 + b2 + b3 for b1, b2, b3 in zip(
+            [vs.beta * v for v in vs.blind_l],
+            [vs.beta * v for v in vs.blind_r],
+            [vs.beta * v for v in vs.blind_o])]
+
+        def er(x):
+            c0, c1 = ring_coeffs(x)
+            return enc.encode_pair(c0, c1)
+
+        cols = {
+            "one":   er(_GR(1)),
+            "s":     er(s),
+            "s2":    er(s * s),
+            "a_one": er(vs.alpha_s * _GR(1)),
+            "a_s":   er(vs.alpha_s * s),
+            "a_s2":  er(vs.alpha_s * s * s),
+            "bl_0":  er(vs.blind_l[0]),
+            "br_0":  er(vs.blind_r[0]),
+            "bo_0":  er(vs.blind_o[0]),
+            "abl_0": er(vs.alpha_v * vs.blind_l[0]),
+            "abr_0": er(vs.alpha_w * vs.blind_r[0]),
+            "abo_0": er(vs.alpha_y * vs.blind_o[0]),
+            "beta_0": er(vs.beta_sum[0]),
+        }
+        return vs, cols
+
+
+    # ---------------------------------------------------------------------------
+    # PROVER: capability = CRS + Eval.  No sk, no Esk.
+
+    class Prover:
+        def __init__(self, cols, Q):
+            self.cols = cols
+            self.Q = Q
+
+        def build_proof(self, u, w, p):
+            h, r = divmod(p, VPOLY)
+            if r != 0:
+                raise ValueError("witness does not satisfy the circuit")
+            # h in GR(2^8,2)[X] as pairs of Z_256 coefficients: h = sum_i
+            # (h_i0 + h_i1 t) X^i.  The s-power columns hold encodings of
+            # 1, s, s^2, so the plain coefficients are applied through the GR
+            # multiplication matrix (_ring_poly_mult below).
+            h_coeffs = [tuple(pair) for pair in _poly_coeffs(h, 3)]
+            if any(c != 0 for pair in h_coeffs[3:] for c in pair):
+                raise ValueError("quotient degree beyond CRS s-powers")
+            # Normalize plain quotient coefficients to least-absolute residues
+            # in Z_256: a ciphertext carries q*e + m with e in [0, q), so the
+            # inner value of h(s) is sum_i h_i*(q*e_i + m_i); using h_i = 250
+            # instead of -6 (same residue mod q) inflates the noise by ~40x and
+            # can push the true sum past the Q/2 window where the final mod Q
+            # resolves to the wrong plaintext representative (off-by-one decode).
+            # Small signed representatives keep |noise| ~ 1e5 << Q/2.
+            h_coeffs = [(c + 128) % 256 - 128 for pair in h_coeffs for c in pair]
+            h_coeffs = [(h_coeffs[i], h_coeffs[i + 1]) for i in range(0, len(h_coeffs), 2)]
+
+            # witness coefficient on the blinded mid columns: in this toy the
+            # mid selectors vanish except for wire 5, whose column carries the
+            # two Z_256 coefficients of w5 (w3 = w4 = 0 contribute nothing).
+            coef = list(ring_coeffs(w[5]))
+            A = _eval_slots([self.cols["bl_0"]], coef, self.Q)
+            B = _eval_slots([self.cols["br_0"]], coef, self.Q)
+            C = _eval_slots([self.cols["bo_0"]], coef, self.Q)
+            A_hat = _eval_slots([self.cols["abl_0"]], coef, self.Q)
+            B_hat = _eval_slots([self.cols["abr_0"]], coef, self.Q)
+            C_hat = _eval_slots([self.cols["abo_0"]], coef, self.Q)
+
+            # D = h(s), D_hat = alpha_s h(s): h on the s-power columns.
+            D = _ring_poly_mult([self.cols["one"], self.cols["s"],
+                                 self.cols["s2"]], h_coeffs, self.Q)
+            D_hat = _ring_poly_mult([self.cols["a_one"], self.cols["a_s"],
+                                     self.cols["a_s2"]], h_coeffs, self.Q)
+
+            # F = beta * (L+R+O)(s): the beta_sum column with witness weights.
+            F = _eval_slots([self.cols["beta_0"]], coef, self.Q)
+
+            return {"A": A, "A_hat": A_hat, "B": B, "B_hat": B_hat, "C": C,
+                    "C_hat": C_hat, "D": D, "D_hat": D_hat, "F": F}
+
+
+    # ---------------------------------------------------------------------------
+    # VERIFIER sk-oracles: the two Dsk interfaces of Def. 6 / Sec. 7.2.
+    # These are the ONLY places sk is used.
+
+    def dsk_image_verify(vs, proof_pairs):
+        """Image-verification oracle (Dsk): every proof ciphertext must be a
+        valid ciphertext (syntactic image check)."""
+        enc = vs.enc
+        for (e0, e1) in proof_pairs.values():
+            if not (enc.is_valid_encoding(e0) and enc.is_valid_encoding(e1)):
+                return False
+        return True
+
+
+    def dsk_quadratic_root_detection(vs, u, proof_pairs):
+        """Quadratic-root-detection oracle (Dsk): decode all proof ciphertexts
+        with sk, rebuild the nine GR(2^8,2) elements, and check the Fig. 2
+        verification equations on the plaintexts -- core QRP check, span check
+        F = beta(A+B+C), and the alpha-consistency relations compared PER
+        Z_256 COEFFICIENT."""
+        if not dsk_image_verify(vs, proof_pairs):
             return False
-    return True
+        enc = vs.enc
+        vals = {name: ring_from_pair((enc.decode(e0), enc.decode(e1)))
+                for name, (e0, e1) in proof_pairs.items()}
+        A, B, C = vals["A"], vals["B"], vals["C"]
+        D, F = vals["D"], vals["F"]
+
+        # public part of p(s), evaluated at the SECRET s (verifier-only data)
+        L_io = sum(SELECTORS[("L", k)] * u[k] for k in sorted(I_IO))
+        R_io = sum(SELECTORS[("R", k)] * u[k] for k in sorted(I_IO))
+        O_io = sum(SELECTORS[("O", k)] * u[k] for k in sorted(I_IO))
+        P = (L_io * R_io - O_io)(vs.s)
+
+        # core QRP check: A*B - C + r_v r_w P + r_v L_io(s) B + r_w A R_io(s)
+        #                 = r_v r_w V(s) D
+        lhs = A * B - C + vs.r_v * vs.r_w * P \
+            + vs.r_v * L_io(vs.s) * B + vs.r_w * A * R_io(vs.s)
+        rhs = vs.r_v * vs.r_w * VPOLY(vs.s) * D
+        if lhs != rhs:
+            return False
+        # span consistency: F = beta * (L+R+O)(s) = beta*(A+B+C)
+        if F != vs.beta * (A + B + C):
+            return False
+        # alpha consistency, per Z_256 coefficient:
+        def coeffwise_eq(x, y):
+            return ring_coeffs(x) == ring_coeffs(y)
+        if not coeffwise_eq(vals["A_hat"], vs.alpha_v * A):
+            return False
+        if not coeffwise_eq(vals["B_hat"], vs.alpha_w * B):
+            return False
+        if not coeffwise_eq(vals["C_hat"], vs.alpha_y * C):
+            return False
+        if not coeffwise_eq(vals["D_hat"], vs.alpha_s * D):
+            return False
+        return True
 
 
-def dsk_quadratic_root_detection(vs, u, proof_pairs):
-    """Quadratic-root-detection oracle (Dsk): decode all proof ciphertexts
-    with sk, rebuild the nine GR(2^8,2) elements, and check the Fig. 2
-    verification equations on the plaintexts -- core QRP check, span check
-    F = beta(A+B+C), and the alpha-consistency relations compared PER
-    Z_256 COEFFICIENT."""
-    if not dsk_image_verify(vs, proof_pairs):
-        return False
-    enc = vs.enc
-    vals = {name: ring_from_pair((enc.decode(e0), enc.decode(e1)))
-            for name, (e0, e1) in proof_pairs.items()}
-    A, B, C = vals["A"], vals["B"], vals["C"]
-    D, F = vals["D"], vals["F"]
+    # ---------------------------------------------------------------------------
+    # Open-set adversary: FULL CRS, no sk, no witness.  Capability = Eval only.
 
-    # public part of p(s), evaluated at the SECRET s (verifier-only data)
-    L_io = sum(SELECTORS[("L", k)] * u[k] for k in sorted(I_IO))
-    R_io = sum(SELECTORS[("R", k)] * u[k] for k in sorted(I_IO))
-    O_io = sum(SELECTORS[("O", k)] * u[k] for k in sorted(I_IO))
-    P = (L_io * R_io - O_io)(vs.s)
+    class Adversary:
+        """Best-possible linear-only forger.  It controls only plain coefficient
+        vectors fed to Eval; every ciphertext it outputs is a Z_Q-linear
+        combination of CRS columns.  The plaintexts it can reach on the mid
+        columns are c * (r_v L5(s)), c' * (r_w * 0) = 0, c'' * (r_y O5(s)) for
+        attacker-chosen c, c', c'' -- with the unit blinds r_* and the point s
+        secret, these are unknown random values, and the verification
+        equations are unsatisfiable for them except with negligible
+        probability."""
 
-    # core QRP check: A*B - C + r_v r_w P + r_v L_io(s) B + r_w A R_io(s)
-    #                 = r_v r_w V(s) D
-    lhs = A * B - C + vs.r_v * vs.r_w * P \
-        + vs.r_v * L_io(vs.s) * B + vs.r_w * A * R_io(vs.s)
-    rhs = vs.r_v * vs.r_w * VPOLY(vs.s) * D
-    if lhs != rhs:
-        return False
-    # span consistency: F = beta * (L+R+O)(s) = beta*(A+B+C)
-    if F != vs.beta * (A + B + C):
-        return False
-    # alpha consistency, per Z_256 coefficient:
-    def coeffwise_eq(x, y):
-        return ring_coeffs(x) == ring_coeffs(y)
-    if not coeffwise_eq(vals["A_hat"], vs.alpha_v * A):
-        return False
-    if not coeffwise_eq(vals["B_hat"], vs.alpha_w * B):
-        return False
-    if not coeffwise_eq(vals["C_hat"], vs.alpha_y * C):
-        return False
-    if not coeffwise_eq(vals["D_hat"], vs.alpha_s * D):
-        return False
-    return True
+        def __init__(self, cols, Q, rng):
+            self.cols = cols
+            self.Q = Q
+            self.rng = rng
 
+        def _mid_proof(self, coef):
+            """Prover-shaped proof from arbitrary plain coefficient vectors.
+            `coef` is [c0, c1] = the plain GR coefficients of the guessed
+            'witness' applied via the multiplication matrix."""
+            Q = self.Q
+            w0, w1 = coef[0], coef[1]
+            A = _ring_mult(self.cols["bl_0"], w0, w1, Q)
+            B = _ring_mult(self.cols["br_0"], w0, w1, Q)
+            C = _ring_mult(self.cols["bo_0"], w0, w1, Q)
+            A_hat = _ring_mult(self.cols["abl_0"], w0, w1, Q)
+            B_hat = _ring_mult(self.cols["abr_0"], w0, w1, Q)
+            C_hat = _ring_mult(self.cols["abo_0"], w0, w1, Q)
+            hc = [(self.rng.randrange(256), self.rng.randrange(256))]
+            D = _ring_poly_mult([self.cols["one"], self.cols["s"],
+                                 self.cols["s2"]], hc + [(0, 0), (0, 0)], Q)
+            D_hat = _ring_poly_mult([self.cols["a_one"], self.cols["a_s"],
+                                     self.cols["a_s2"]], hc + [(0, 0), (0, 0)], Q)
+            F = _ring_mult(self.cols["beta_0"], w0, w1, Q)
+            return {"A": A, "A_hat": A_hat, "B": B, "B_hat": B_hat, "C": C,
+                    "C_hat": C_hat, "D": D, "D_hat": D_hat, "F": F}
 
-# ---------------------------------------------------------------------------
-# Open-set adversary: FULL CRS, no sk, no witness.  Capability = Eval only.
+        def random_attempt(self):
+            """Strategy (i): random prover-like coefficient combinations
+            (equivalent to a completely wrong witness)."""
+            return self._mid_proof([self.rng.randrange(256),
+                                    self.rng.randrange(256)])
 
-class Adversary:
-    """Best-possible linear-only forger.  It controls only plain coefficient
-    vectors fed to Eval; every ciphertext it outputs is a Z_Q-linear
-    combination of CRS columns.  The plaintexts it can reach on the mid
-    columns are c * (r_v L5(s)), c' * (r_w * 0) = 0, c'' * (r_y O5(s)) for
-    attacker-chosen c, c', c'' -- with the unit blinds r_* and the point s
-    secret, these are unknown random values, and the verification
-    equations are unsatisfiable for them except with negligible
-    probability."""
+        def structured_attempt(self):
+            """Strategy (ii): structured linear-only attack.  The attacker works
+            in the plaintext world: it guesses the blinded mid-column plaintexts
+            (bL, bR, bO), picks target A, B, and solves the core check for C
+            using its guesses for r_v, r_w, P, L_io(s), R_io(s), V(s) (all
+            unknown); it then tries to realize the targets through Eval by
+            feeding coefficient-1 combinations of the CRS columns -- which
+            yields the REAL column plaintexts, not the guesses.  Acceptance
+            requires the guess to coincide with reality (probability ~ 2^-32
+            for the unit blinds alone, times the secret s)."""
+            rng = self.rng
+            rv = _GR((1, 1)); rw = _GR((1, 1))          # guessed blind units
+            # guessed secret-dependent plaintexts (all wrong except w.p. 2^-32)
+            gLio = _GR((rng.randrange(256), rng.randrange(256)))
+            gRio = _GR((rng.randrange(256), rng.randrange(256)))
+            gP = _GR((rng.randrange(256), rng.randrange(256)))
+            gVs = _GR((rng.randrange(256), rng.randrange(256)))
 
-    def __init__(self, cols, Q, rng):
-        self.cols = cols
-        self.Q = Q
-        self.rng = rng
+            At = _GR((rng.randrange(256), rng.randrange(256)))
+            Bt = _GR((rng.randrange(256), rng.randrange(256)))
+            # solve C = A*B + r_v r_w P + r_v L_io B + r_w A R_io - r_v r_w V D
+            Ct = At * Bt + rv * rw * gP + rv * gLio * Bt + rw * At * gRio \
+                - rv * rw * gVs * _GR(0)
 
-    def _mid_proof(self, coef):
-        """Prover-shaped proof from arbitrary plain coefficient vectors.
-        `coef` is [c0, c1] = the plain GR coefficients of the guessed
-        'witness' applied via the multiplication matrix."""
-        Q = self.Q
-        w0, w1 = coef[0], coef[1]
-        A = _ring_mult(self.cols["bl_0"], w0, w1, Q)
-        B = _ring_mult(self.cols["br_0"], w0, w1, Q)
-        C = _ring_mult(self.cols["bo_0"], w0, w1, Q)
-        A_hat = _ring_mult(self.cols["abl_0"], w0, w1, Q)
-        B_hat = _ring_mult(self.cols["abr_0"], w0, w1, Q)
-        C_hat = _ring_mult(self.cols["abo_0"], w0, w1, Q)
-        hc = [(self.rng.randrange(256), self.rng.randrange(256))]
-        D = _ring_poly_mult([self.cols["one"], self.cols["s"],
-                             self.cols["s2"]], hc + [(0, 0), (0, 0)], Q)
-        D_hat = _ring_poly_mult([self.cols["a_one"], self.cols["a_s"],
-                                 self.cols["a_s2"]], hc + [(0, 0), (0, 0)], Q)
-        F = _ring_mult(self.cols["beta_0"], w0, w1, Q)
-        return {"A": A, "A_hat": A_hat, "B": B, "B_hat": B_hat, "C": C,
-                "C_hat": C_hat, "D": D, "D_hat": D_hat, "F": F}
-
-    def random_attempt(self):
-        """Strategy (i): random prover-like coefficient combinations
-        (equivalent to a completely wrong witness)."""
-        return self._mid_proof([self.rng.randrange(256),
-                                self.rng.randrange(256)])
-
-    def structured_attempt(self):
-        """Strategy (ii): structured linear-only attack.  The attacker works
-        in the plaintext world: it guesses the blinded mid-column plaintexts
-        (bL, bR, bO), picks target A, B, and solves the core check for C
-        using its guesses for r_v, r_w, P, L_io(s), R_io(s), V(s) (all
-        unknown); it then tries to realize the targets through Eval by
-        feeding coefficient-1 combinations of the CRS columns -- which
-        yields the REAL column plaintexts, not the guesses.  Acceptance
-        requires the guess to coincide with reality (probability ~ 2^-32
-        for the unit blinds alone, times the secret s)."""
-        rng = self.rng
-        rv = _GR((1, 1)); rw = _GR((1, 1))          # guessed blind units
-        # guessed secret-dependent plaintexts (all wrong except w.p. 2^-32)
-        gLio = _GR((rng.randrange(256), rng.randrange(256)))
-        gRio = _GR((rng.randrange(256), rng.randrange(256)))
-        gP = _GR((rng.randrange(256), rng.randrange(256)))
-        gVs = _GR((rng.randrange(256), rng.randrange(256)))
-
-        At = _GR((rng.randrange(256), rng.randrange(256)))
-        Bt = _GR((rng.randrange(256), rng.randrange(256)))
-        # solve C = A*B + r_v r_w P + r_v L_io B + r_w A R_io - r_v r_w V D
-        Ct = At * Bt + rv * rw * gP + rv * gLio * Bt + rw * At * gRio \
-            - rv * rw * gVs * _GR(0)
-
-        # The attacker tries to realize the guessed targets through Eval:
-        # it picks the plain "witness" coefficients whose multiplication
-        # matrix it *hopes* steers the columns to (At, Bt, Ct) and feeds a
-        # guessed D = gVs * 0 = 0 into the s-power columns.  But Eval only
-        # ever produces the REAL column plaintexts multiplied by the real
-        # blinded values, so the emitted encodings decode to the true
-        # (unknown) CRS plaintexts, not to the guesses.  Steering plaintexts
-        # would require inverting the secret unit multiplication at the
-        # secret point: infeasible.  (At, Bt, Ct) are computed here only to
-        # document what the attacker is aiming at; its actual power is the
-        # coefficient pair fed to _mid_proof.
-        del Ct
-        return self._mid_proof([rng.randrange(256), rng.randrange(256)])
+            # The attacker tries to realize the guessed targets through Eval:
+            # it picks the plain "witness" coefficients whose multiplication
+            # matrix it *hopes* steers the columns to (At, Bt, Ct) and feeds a
+            # guessed D = gVs * 0 = 0 into the s-power columns.  But Eval only
+            # ever produces the REAL column plaintexts multiplied by the real
+            # blinded values, so the emitted encodings decode to the true
+            # (unknown) CRS plaintexts, not to the guesses.  Steering plaintexts
+            # would require inverting the secret unit multiplication at the
+            # secret point: infeasible.  (At, Bt, Ct) are computed here only to
+            # document what the attacker is aiming at; its actual power is the
+            # coefficient pair fed to _mid_proof.
+            del Ct
+            return self._mid_proof([rng.randrange(256), rng.randrange(256)])
 
 
-# ---------------------------------------------------------------------------
+    # ---------------------------------------------------------------------------
 
 def demo_bgv_inputs(u):
     """FHE inputs: the public input u is encrypted with the asymmetric
@@ -606,6 +617,7 @@ def demo_bgv_inputs(u):
     # --- Encrypt the public input words ----------------------------------
     # u = {0: GR(1), 1: GR(90), 2: GR(60), 6: GR(210)}: extract the
     # Z_256 constant coefficients (the '0' components of the GR elements).
+    I_IO = {0, 1, 2, 6}  # local copy: also defined inside the Sage guard
     m_words = [int(u[k][0]) for k in sorted(I_IO)]
     cts = [bgv.encrypt(pk, m) for m in m_words]
     print(f"BGV encrypted {len(cts)} input words: {m_words}")
@@ -698,9 +710,11 @@ def demo_cardiac_output(sv=70, hr=72):
 
     The server holds NO secret of either layer: no BGV sk, no encoding
     sk, no secret evaluation point -- only the public ciphertexts and
-    the CRS.  Stage B (proving the relinearized product) remains open;
-    this demo verifies the raw tensor product, and the client decrypts
-    the verified three-component ciphertext directly.
+    the CRS.  Stage B (proving the relinearized product, now
+    implemented in stage_b_circuit.py / stage_b_client.py) closes the
+    relinearization gap elsewhere in the repo; this demo verifies the
+    raw tensor product, and the client decrypts the verified
+    three-component ciphertext directly.
 
     Since Session 4 the proof is the NINE-element construction
     (nine_wire_proof.py, spec Sec. 6): verification is statement-driven
@@ -1018,7 +1032,7 @@ def demo_vc_protocol(sys_val=120, dia_val=90):
 SEED_DEMO = 20261228
 
 
-def run_demo():
+def run_demo(skip_fig2=False):
     SEED = SEED_DEMO
     rng = pyrandom.Random(SEED)
     # The prover applies exactly ONE Eval level (a single linear combination
@@ -1029,43 +1043,49 @@ def run_demo():
     params = RegevParams(depth=1)
     Q = params.Q
 
-    u = {0: _GR(1), 1: _GR(90), 2: _GR(60), 6: _GR(210)}
-    vs, cols = verifier_setup(rng, params)
+    if not skip_fig2:
+        u = {0: _GR(1), 1: _GR(90), 2: _GR(60), 6: _GR(210)}
+        vs, cols = verifier_setup(rng, params)
 
-    w, p = find_witness(u)
-    h, r = divmod(p, VPOLY)
-    assert r == 0
-    print("witness found programmatically: w5 =", w[5],
-          " h(X) =", list(h))
+        w, p = find_witness(u)
+        h, r = divmod(p, VPOLY)
+        assert r == 0
+        print("witness found programmatically: w5 =", w[5],
+              " h(X) =", list(h))
 
-    # (a) honest run: prover with witness + CRS only (no sk, no Esk)
-    prover = Prover(cols, Q)
-    proof = prover.build_proof(u, w, p)
-    honest_ok = dsk_quadratic_root_detection(vs, u, proof)
-    print("honest proof accepted:", honest_ok)
+        # (a) honest run: prover with witness + CRS only (no sk, no Esk)
+        prover = Prover(cols, Q)
+        proof = prover.build_proof(u, w, p)
+        honest_ok = dsk_quadratic_root_detection(vs, u, proof)
+        print("honest proof accepted:", honest_ok)
 
-    # (b) tamper: flip one unit in one ciphertext's c1
-    bad = dict(proof)
-    e0, e1 = bad["B"]
-    a, c1 = e1
-    bad["B"] = (e0, (a, (c1 + 1) % Q))
-    tamper_rejected = not dsk_quadratic_root_detection(vs, u, bad)
-    print("tampered proof rejected:", tamper_rejected)
+        # (b) tamper: flip one unit in one ciphertext's c1
+        bad = dict(proof)
+        e0, e1 = bad["B"]
+        a, c1 = e1
+        bad["B"] = (e0, (a, (c1 + 1) % Q))
+        tamper_rejected = not dsk_quadratic_root_detection(vs, u, bad)
+        print("tampered proof rejected:", tamper_rejected)
 
-    # (c) open-set forgery: full CRS, no sk, no witness
-    adv = Adversary(cols, Q, pyrandom.Random(SEED + 1))
-    N = 200
-    acc_i = 0
-    for _ in range(N):
-        if dsk_quadratic_root_detection(vs, u, adv.random_attempt()):
-            acc_i += 1
-    print(f"random-combination forgeries accepted: {acc_i}/{N}")
+        # (c) open-set forgery: full CRS, no sk, no witness
+        adv = Adversary(cols, Q, pyrandom.Random(SEED + 1))
+        N = 200
+        acc_i = 0
+        for _ in range(N):
+            if dsk_quadratic_root_detection(vs, u, adv.random_attempt()):
+                acc_i += 1
+        print(f"random-combination forgeries accepted: {acc_i}/{N}")
 
-    acc_ii = 0
-    for _ in range(N):
-        if dsk_quadratic_root_detection(vs, u, adv.structured_attempt()):
-            acc_ii += 1
-    print(f"structured linear-only forgeries accepted: {acc_ii}/{N}")
+        acc_ii = 0
+        for _ in range(N):
+            if dsk_quadratic_root_detection(vs, u, adv.structured_attempt()):
+                acc_ii += 1
+        print(f"structured linear-only forgeries accepted: {acc_ii}/{N}")
+    else:
+        u = {0: (1, 0), 1: (90, 0), 2: (60, 0), 6: (210, 0)}
+        honest_ok = tamper_rejected = None
+        acc_i = acc_ii = 0
+        print("Demo 1 (GR(2^8,2) prover/verifier) skipped: Sage not available")
 
     print()
     print("--- FHE inputs (BGV-style encoding) ---")
@@ -1079,15 +1099,20 @@ def run_demo():
 
     print()
     print("=== SUMMARY ===")
-    print(f"honest accepted:           {honest_ok}")
-    print(f"tamper rejected:           {tamper_rejected}")
-    print(f"forgery (random) accepted: {acc_i}/{N}")
-    print(f"forgery (structured) acc.: {acc_ii}/{N}")
+    if honest_ok is not None:
+        print(f"honest accepted:           {honest_ok}")
+        print(f"tamper rejected:           {tamper_rejected}")
+        print(f"forgery (random) accepted: {acc_i}/{N}")
+        print(f"forgery (structured) acc.: {acc_ii}/{N}")
     print(f"cardiac output (CO=SV*HR):  {co_ok}")
     return (honest_ok and tamper_rejected and acc_i == 0 and acc_ii == 0
             and co_ok and vc_ok)
 
 
 if __name__ == "__main__":
-    ok = run_demo()
+    if not SAGE_AVAILABLE and "--no-fig2" not in sys.argv:
+        print("Sage is not installed; Demo 1 needs it.  Pass --no-fig2 to")
+        print("run only the pure-Python demos (2-4).")
+        raise SystemExit(1)
+    ok = run_demo(skip_fig2=not SAGE_AVAILABLE)
     raise SystemExit(0 if ok else 1)

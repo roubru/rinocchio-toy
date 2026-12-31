@@ -35,24 +35,53 @@ scheme tables → **Parameters at a glance**.
 | [nine_wire_proof.py](nine_wire_proof.py) | The nine-element Stage-A proof: `NineWireSetup`/`NineWirePublicKey`/`NineWireProver` and the designated-verifier `NineWireSession` — statement-bound (input ciphertexts + returned triple), decode/identity/scaled-quotient checks per ring coordinate, no gate recomputation |
 | [nine_wire_stage_a.py](nine_wire_stage_a.py) | Stage-A statement adapter: `stage_a_setup`, `stage_a_wires`, `open_stage_a_session` — builds the circuit instance from `(ct, ctp, out)` and opens the verifying session |
 | [nine_wire_keys.py](nine_wire_keys.py) | Explicit public proving package / private verification package (JSON) for the nine-wire proof, with strict validation on parse |
+| [circuit_qrp.py](circuit_qrp.py) | Generic ring-circuit compiler used by the Stage B bridge and composed circuit (`Circuit`, linear-equality compilation through the fixed one wire) |
+| [digit_bridge_circuit.py](digit_bridge_circuit.py) | Stage B.2 bridge: byte-range bit conditions, native digit reconstruction, canonical bound comparator and the single canonical builder `digit_views` (both ring views of one transmitted digit vector) |
+| [stage_b_circuit.py](stage_b_circuit.py) | The composed Stage B circuit (146 gates): raw tensor + digit gadget + comparator + relinearization switch; `StageBServer` (keyless), `open_stage_b_session`; the deterministic scalar conversion `stage_b_scalar_constraints` / `to_nine_wire_circuit` |
+| [stage_b_client.py](stage_b_client.py) | Stage B client side: canonical statement builder, compiled-circuit identity checks, the data-only request/worker transport, and `accept_stage_b` (verify BEFORE decrypt, explicit branching, `-O`-safe) |
+| [test_stage_b.py](test_stage_b.py) | Compiler-equivalence tests (ring vs scalar representations, constraint-for-constraint) plus a full-size honest Stage B run |
+| [test_stage_b_integration.py](test_stage_b_integration.py) | Stage B end-to-end acceptance: cross-process proof from the public package alone, digit-view recreation, verify-before-decrypt under `-O`, rejection matrix |
+| [test_digit_bridge.py](test_digit_bridge.py) | Bridge-circuit tests: bit conditions, packed byte equalities, reconstruction, comparator bound |
+| [test_circuit_qrp.py](test_circuit_qrp.py) | Generic ring-compiler tests |
+| [test_bgv_switch.py](test_bgv_switch.py) | Unproved BGV switch tests at the integration parameters |
+| [benchmark_stages.py](benchmark_stages.py) | Reproducible benchmark: direct BGV vs Stage A vs Stage B on identical parameters (`--reps`, medians, measured sizes; see the Benchmark section) |
 | [test_bgv.py](test_bgv.py) | pytest suite for the BGV scheme (roundtrip over all 256 plaintexts, key separation, homomorphic ops incl. wrap, multiplicative roundtrip + noise budget, depth-2 chains, ciphertext validity) |
 | [test_ring_mult.py](test_ring_mult.py) | pytest suite for the Stage-A ring-multiplication proof (honest accept, decrypt to 5040, random plaintext pairs, tamper rejection on inputs/`d0`/`d1`/`d2`/coefficients/proof elements, bad witness, key-package validation) on the nine-wire path |
 | [test_nine_wire.py](test_nine_wire.py) | pytest suite for the nine-wire statement-bound proof (schema/encoding validation, per-coordinate identities, instrumentation vs an independent oracle, work scaling independent of gate count) |
 | [smoke_nine_wire.py](smoke_nine_wire.py) | Manual harness for the nine-wire proof: honest roundtrip, tamper rejections, bad-witness prover error vs verifier rejection, random pairs |
-| `archive/` | Earlier exploratory implementations kept for history (superseded by the files above) |
+| [archive/](archive/) | Earlier exploratory implementations kept for history (superseded by the files above) |
 
 ## Running
 
 ```bash
-# demos (needs Sage — the circuit ring GR(2^8,2) uses Sage polynomial rings)
+# demos (Demo 1 needs Sage — the circuit ring GR(2^8,2) uses Sage
+# polynomial rings; on a Sage-less machine, --no-fig2 runs Demos 2-4)
 python3 rinocchio_faithful.py
+python3 rinocchio_faithful.py --no-fig2
 
 # unit tests
 python3 -m pytest test_bgv.py test_circuit_qrp.py test_ring_mult.py test_nine_wire.py -v
 
 # manual Stage-A harness (honest roundtrip + tamper rejections + random pairs)
 python3 smoke_nine_wire.py
+
+# full test suite incl. the slow full-size Stage B cases (~8-10 min)
+python3 -m pytest -m "" -q
+
+# Stage B acceptance only (fast subset; add -m "" or drop for slow)
+python3 -m pytest test_stage_b_integration.py -q -m "not slow"
+python3 -m pytest test_stage_b.py -q
+
+# benchmark: direct BGV vs Stage A vs Stage B (default 5 reps, medians)
+python3 benchmark_stages.py --reps 5 --diagnostics
 ```
+
+Environment notes (this machine): Python 3.13, no Sage installed, so
+the Sage-dependent Fig. 2 demo ring `GR(2⁸,2)` (Demo 1) cannot run
+here; every other demo and all test files above are pure Python.
+`python3 -O` runs the acceptance path unchanged (no `assert` on it);
+five pre-existing `test_bgv.py` checks fail under `-O` (they rely on
+`assert` as a test mechanism) and are unrelated to the protocol.
 
 ## The two encoding schemes and their three Def. 6 functions
 
@@ -130,6 +159,10 @@ plaintext), `q = 2⁵⁶`-ish (BGV ciphertext = QRP ring), `Q ≈ 2¹⁹⁰`
 | toy CRS units | `s=7`, `rv=13`, `rw=17`, `β=3` | secret point, blinding units, span factor (demo values) |
 
 ## Demo 1 — the Fig. 2 SNARK (main demo)
+
+> Requires Sage (the `GR(2⁸,2)` ring). On a Sage-less machine, run
+> `python rinocchio_faithful.py --no-fig2` for Demos 2–4 only; the
+> module imports cleanly and exits non-zero without `--no-fig2`.
 
 Circuit: a 7-wire toy circuit over `GR(2⁸,2) = (Z/256)[t]/(t²+t+1)`
 (Lagrange-basis wire selectors; IO wires {0,1,2,6}, mid wires {3,4,5},
@@ -231,10 +264,15 @@ the encoding `sk`, or the secret evaluation point.
 
 **Proof boundary**: the proof covers the **raw tensor product** only.
 A proof of the raw product does not automatically prove an
-independently relinearized ciphertext; Stage B (proving the
-relinearization switch itself) remains open. The client here decrypts
-the verified three-component ciphertext directly — no relinearization
-needed.
+independently relinearized ciphertext. Stage B closes this gap:
+[stage_b_circuit.py](stage_b_circuit.py) +
+[stage_b_client.py](stage_b_client.py) implement the project's extra
+QRP circuit that proves the relinearization switch itself (146 gates,
+see [Benchmark](#benchmark) below); the paper's protocol stops at the
+raw tensor product. Here in Demo 3 the client still decrypts the
+verified three-component ciphertext directly — no relinearization
+needed — so Stage B is exercised by its own test suites and the
+benchmark, not by Demo 3.
 
 ## Demo 4 — the two-layer VC protocol (paper Sec. 7)
 
@@ -323,11 +361,124 @@ coincides with the true integer quotient `MAP = 100`.
 | Sec. 7.2 noise budget | encoding correctness window | [encoding_regev.py](encoding_regev.py): `RegevParams` bound `depth·((q−1)+(q−1)·lin_coeffs)·n·q·sigma < Q/4` |
 | Sec. 7.3 | Two-layer architecture; ring match `q_enc = q_bgv`; multiplication via the ciphertext-component ring | Demo 4 (word-level match) and Demo 3 / [encoding_ring_mult.py](encoding_ring_mult.py): `CiphertextRing` with `q` as both BGV ciphertext modulus and QRP ring modulus |
 | Sec. 7.3 + App. D | QRP for ciphertext multiplication (tensor-product gates) | [encoding_ring_mult.py](encoding_ring_mult.py): `RingMultQRP` (gate points, target polynomial); [nine_wire_proof.py](nine_wire_proof.py) + [nine_wire_stage_a.py](nine_wire_stage_a.py): setup CRS (`alpha`/`beta`), gate construction, per-coordinate identity + scaled quotient checks |
-| App. D/E | Relinearization / key switching excluded from the CRS | not covered by the proof (Stage A boundary); BGV-layer relinearization exists in [encoding_bgv.py](encoding_bgv.py): `BGVEncryption.multiply` + `evk`, unproved |
+| Sec. 7.2–7.4 (revised ePrint 2021/322) | Two-layer construction: BGV layer + encoding layer; designated-verifier decode; multiplication layer | Demo 4; [encoding_regev.py](encoding_regev.py) + [encoding_bgv.py](encoding_bgv.py): `eval_linear` + `BGVEncryption.multiply` under the ring match `q_bgv = q` |
+| App. D/E | Relinearization / key switching excluded from the CRS | not covered by the paper's proof (Stage A boundary); the project's extra Stage B circuit (below) closes this: [stage_b_circuit.py](stage_b_circuit.py) proves `BGVEncryption.multiply` + `evk` relinearization |
 | Negacyclic ring `Z_q[X]/(Xⁿ+1)`, `q ≡ 1 mod 2n`, exceptional sets | ring prerequisites for the QRP | [encoding_ring_mult.py](encoding_ring_mult.py): `CiphertextRing`, `find_qb`, `is_prime` |
 
-Test status: `test_bgv.py` (30) + `test_circuit_qrp.py` (9) +
-`test_ring_mult.py` (34) + `test_nine_wire.py` (37) all pass;
-`smoke_nine_wire.py` verifies the honest roundtrip, tamper rejections,
-the distinct bad-witness prover error vs verifier rejection and random
-pairs. Deviations from the paper are listed in the honesty notes above.
+## Design note (Stage A and Stage B)
+
+**Public-only proving.** All three SNARK provers (`Prover` in
+rinocchio_faithful.py, `NineWireProver`, `StageBServer`) hold only the
+public CRS, public evaluation keys and ciphertexts. Neither the BGV
+secret key nor the encoding decode key `Esk` ever reaches a prover;
+decoding is a designated-verifier oracle (`Dsk`, verifier-side only).
+
+**The three moduli.** (1) plaintext modulus `t` (Demo 3: `t = 2¹⁶`);
+(2) BGV ciphertext modulus `q` (Demo 3: 56-bit prime `q ≡ 1 mod 64`,
+double use as the QRP ring modulus, Sec. 7.3); (3) encoding modulus
+`Q` (Demo 3: `Q = 2¹⁹⁰ + 51`), chosen against the Def. 6 / Sec. 7.2
+noise budget `depth·((q−1) + (q−1)·lin_coeffs)·n·q·σ < Q/4`.
+
+**Nine encoded elements (Stage A).** The verified relation covers the
+raw tensor product `(d₀, d₁, d₂)` of two encryptions. Nine wires are
+encoded: `WIRE_ONE`, the two ciphertext-component pairs
+`(c₀,c₁)`, `(c₀′,c₁′)`, the three product shares `d₀,d₁,d₂`, and the
+quotient wire `w` (see `WIRE_*` constants in
+[nine_wire_stage_a.py](nine_wire_stage_a.py)). The 9-element proof
+matches Fig. 2's verification equations.
+
+**Stage A triple vs Stage B pair.** Stage A's honest output is the
+triple `(d₀, d₁, d₂)` with the identity `d₀ + d₁·s + d₂·s² =
+m·m′ (mod q)`; the client decrypts by summing the shares mod `q`
+first, centering once, then reducing mod `t`. Stage B instead proves
+the *relinearized* ciphertext: a **pair** `(e₀, e₁)` plus **eight
+public digit vectors** (the 8-slot evaluation-key output decomposition;
+2,048 auxiliary bytes in the benchmark). The Stage B circuit's public
+inputs include all eight digit vectors, so the statement covers exactly
+what the client receives.
+
+**Two derived digit views, one data.** For each of the eight
+transmitted digit vectors `z_k`, the circuit checks both a
+coefficient view `D_k = from_coefficients(z_k)` and a CRT view
+`P_k = lift_crt(z_k)`. Both are derived from the *same* `z_k` by one
+canonical builder (`digit_bridge_circuit.digit_views`), so
+`CRT(P_k)[j] = z_k[j]` holds by construction — the verifier never
+accepts two independent views and performs no digit division (this is
+the cross-check exercised in `test_stage_b.py`). Disclosure/communication
+cost: the eight digit vectors are **public inputs** (2,048 auxiliary
+bytes on the wire; measured in the benchmark total). They expose
+information equivalent to the raw `d₂` component — the setting is
+non-ZK, and `d₂` is a deterministic function of the public inputs.
+This bridge is a toy-specific design choice, not a paper mechanism.
+
+**Paper protocol vs project's extra circuit.** The paper (revised
+ePrint 2021/322, Sec. 5.1 and 7.2–7.4) proves the encoding layer over
+the raw tensor product only. The Stage B circuit
+([stage_b_circuit.py](stage_b_circuit.py), 146 gates, 181 wires) is a
+**project addition** that additionally proves the BGV relinearization
+switch; it is educational code, not a paper construction.
+
+## Benchmark
+
+Reproduce with (Python 3.13, no Sage; medians of 5 runs, one warm-up,
+seed 20261231, `t = 2¹⁶`, `q = 72057594037928897`, `n = 32`, `m = 57`,
+`Q = 2¹⁹⁰ + 51`, depth 3, σ = 1, inputs 70·72 = 5040):
+
+```bash
+.venv/bin/python benchmark_stages.py --reps 5 --diagnostics
+```
+
+Offline (once, reusable across runs — **excluded** from online medians):
+
+| Item | Stage A | Stage B |
+|---|---|---|
+| circuit compile | 0.0016 s | 0.0118 s |
+| CRS generation | 0.18 s | 52.0 s |
+| package serialization | 0.072 s | 37.1 s |
+| public package size | 1,447,552 B | 95,909,084 B |
+| verify-key package | 6,101 B | 132,909 B |
+
+Online (per query, median of 5; shared eval key 4,096 B / 8 slots; BGV
+pk 512 B itemized separately):
+
+| Phase | Direct BGV | Stage A | Stage B |
+|---|---|---|---|
+| evaluation (incl. trace/witness where built) | 0.0062 s | 0.0016 s | 1.6324 s¹ |
+| proof generation² | — | 0.0093 s | (in ¹) |
+| response framing | 0.0002 s | 0.0025 s | 0.0153 s |
+| client statement prep | — | 0.0024 s | 0.2116 s |
+| verification | — | 0.0040 s | 0.0094 s |
+| decryption | 0.0002 s | 0.0006 s | 0.0002 s |
+| **end-to-end (sum of windows)** | **0.0064 s** | **0.0205 s** | **1.9154 s** |
+| proof bytes | — | 564,658 B | 564,679 B |
+| auxiliary bytes | — | — | 2,048 B |
+| ciphertext bytes | 512 B | 768 B (raw triple) | 512 B (pair) |
+| **total server response** | **1,213 B** | **566,490 B** | **567,097 B** |
+
+¹ single timed window around the whole traced evaluation + statement +
+witness + proof build (`response(with_trace=True)`); no double counting.
+² Stage A only: quotient polynomial + encoding generation, timed
+separately from tensor evaluation.
+
+Circuit metrics: Stage A — 4 gates, 9 wires (8 public, 1 intermediate),
+T-degree 4, H-degree bound 2, observed 2. Stage B — 146 gates, 181 wires
+(47 public, 134 intermediate), T-degree 146, H-degree bound 144,
+observed 144. Observed degrees measured as the top nonzero quotient
+coefficient index (`--diagnostics`, untimed).
+
+Noise measured: max |centered coefficient| of the decrypted ciphertext
+(inner-product convention `t·E + m`, centered once): direct BGV
+7.6·10¹³, Stage B 1.1·10¹⁴ — both far below `q/2 ≈ 3.6·10¹⁶`.
+
+Honest readings: all three paths decrypt 5040 correctly. The two SNARK
+paths trade ~0.2–1.9 s of online time and ~0.57 MB of response for a
+proof of correctness; Stage B additionally pays ~52 s CRS + ~96 MB
+offline. End-to-end excludes client-side BGV encryption (input prep is
+not server work). Single-run items: none beyond the medians above
+(offline costs measured once, labeled as single runs).
+
+Test status: full suite 267 passed (`pytest -m "" -q`), Stage B
+integration 83 passed, `test_stage_b.py` 21 passed (also 83 under
+`-O`); `smoke_nine_wire.py` exits 0. Demos 2–4 run on this
+Sage-less machine; Demo 1 requires Sage. Deviations from the paper are
+listed in the honesty notes above.
