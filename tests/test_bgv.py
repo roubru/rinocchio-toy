@@ -45,9 +45,9 @@ class TestRoundtrip:
 
     def test_plaintext_must_be_in_range(self, bgv, keys):
         pk = keys["pk"]
-        with pytest.raises(AssertionError):
+        with pytest.raises(ValueError):
             bgv.encrypt(pk, 256)  # m >= t
-        with pytest.raises(AssertionError):
+        with pytest.raises(ValueError):
             bgv.encrypt(pk, -1)
 
     def test_ring_element_messages(self, bgv, keys, params):
@@ -74,7 +74,7 @@ class TestRoundtrip:
         pk = keys["pk"]
         bad = [0] * 32
         bad[0] = 256
-        with pytest.raises(AssertionError):
+        with pytest.raises(ValueError):
             bgv.encrypt(pk, bad)
 
 
@@ -180,7 +180,7 @@ class TestMultiplication:
     def test_multiply_requires_relin_key(self, mul_bgv, keys):
         # A fresh instance with keygen() only: no switch key -> no multiply.
         pk = keys["pk"]
-        with pytest.raises(AssertionError):
+        with pytest.raises((RuntimeError, ValueError)):
             mul_bgv.multiply(mul_bgv.encrypt(pk, 2), mul_bgv.encrypt(pk, 3))
 
     def test_multiply_roundtrip(self, mul_bgv, mul_keys):
@@ -255,11 +255,11 @@ class TestCiphertextValidity:
 
 class TestParams:
     def test_q_gt_t(self):
-        with pytest.raises(AssertionError):
+        with pytest.raises(ValueError):
             BGVParams(t=256, q=128, n=32)
 
     def test_n_power_of_2(self):
-        with pytest.raises(AssertionError):
+        with pytest.raises(ValueError):
             BGVParams(t=256, q=1 << 32, n=20)
 
     def test_defaults(self):

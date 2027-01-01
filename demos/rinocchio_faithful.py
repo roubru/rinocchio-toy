@@ -186,8 +186,13 @@ if SAGE_AVAILABLE:
 
 
     def is_unit(x):
-        """Unit test for GR(2^8,2): both Z/256 coefficients odd."""
-        return all(int(c) % 2 == 1 for c in x)
+        """Unit test for GR(2^8,2) = (Z/256)[t]/(t^2+t+1): the reduction
+        of x mod 2 must be a unit of (Z/2)[t]/(t^2+t+1) = F_4, i.e.
+        NONZERO -- so at least one of the two Z/256 coefficients must be
+        odd (NOT both: both-odd would restrict to the wrong residue
+        class, excluding e.g. the gate point 1+t and any unit like
+        (90, 1))."""
+        return any(int(c) % 2 == 1 for c in x)
 
 
     def ring_coeffs(x):
@@ -292,14 +297,18 @@ if SAGE_AVAILABLE:
     def _ring_mult(col, w0, w1, Q):
         """Eval-combine ONE ring-element ciphertext column pair (E(c0), E(c1))
         into an encoding of w * m, where w = w0 + w1*t is a PLAIN ring element
-        and m is the column's (hidden) plaintext.  Multiplication by w is
-        Z_256-bilinear on coefficient pairs, and with t^2 = -1 - t:
+        and m = (b0, b1) is the column's (hidden) ring-element plaintext.
+        Multiplication by w is Z_256-bilinear on coefficient pairs, and with
+        t^2 = -1 - t:
 
             w * (b0 + b1 t) = (w0 b0 - w1 b1) + (w1 b0 + (w0 - w1) b1) t.
 
-        So slot 0 of the result is the Z_Q-linear combination
-        w0*E(b0) + (-w1)*E(b1) and slot 1 is w1*E(b0) + (w0-w1)*E(b1):
-        still a single componentwise linear homomorphism application."""
+        So BOTH output slots are Z_Q-linear combinations of the TWO
+        ciphertexts: slot 0 is w0*E(b0) + (-w1)*E(b1) and slot 1 is
+        w1*E(b0) + (w0-w1)*E(b1) -- a single componentwise linear
+        homomorphism application.  (The column's second coefficient must
+        ride slot 1's ciphertext: dropping it, e.g. via a zip or a
+        single-slot evaluation, would silently lose w1*b1 terms.)"""
         e0, e1 = col
         c0 = _eval_linear([e0, e1], [w0 % Q, (-w1) % Q], Q)
         c1 = _eval_linear([e0, e1], [w1 % Q, (w0 - w1) % Q], Q)
@@ -339,7 +348,7 @@ if SAGE_AVAILABLE:
         # demo run (setup, honest proof, all forgery attempts) is reproducible
         # from a single seed.
         enc = RegevEncoding(params, rng=rng)
-        enc.gen()                                    # sk <- Z_q^n (verifier only)
+        enc.gen()                                    # sk <- Z_Q^n (verifier only)
 
         s = _random_unit(rng)                        # fresh SECRET CRS point
         vs = VerifierSecret()
@@ -403,6 +412,12 @@ if SAGE_AVAILABLE:
             self.Q = Q
 
         def build_proof(self, u, w, p):
+            # explicit input validation (never asserts: must behave
+            # identically under `python3 -O`)
+            if len(w) != len(I_MID):
+                raise ValueError(
+                    f"witness must supply exactly the mid wires "
+                    f"{sorted(I_MID)}")
             h, r = divmod(p, VPOLY)
             if r != 0:
                 raise ValueError("witness does not satisfy the circuit")
@@ -422,17 +437,28 @@ if SAGE_AVAILABLE:
             # Small signed representatives keep |noise| ~ 1e5 << Q/2.
             h_coeffs = [(c + 128) % 256 - 128 for pair in h_coeffs for c in pair]
             h_coeffs = [(h_coeffs[i], h_coeffs[i + 1]) for i in range(0, len(h_coeffs), 2)]
+            # quotient-degree check BEFORE truncation: anything above the
+            # CRS s-power table must be refused, not silently dropped
+            # (the earlier per-coefficient check only caught degree 3,
+            # never the higher degrees the slice ignored)
+            if any(any(c != 0 for c in pair) for pair in h_coeffs[3:]):
+                raise ValueError("quotient degree beyond CRS s-powers")
 
-            # witness coefficient on the blinded mid columns: in this toy the
-            # mid selectors vanish except for wire 5, whose column carries the
-            # two Z_256 coefficients of w5 (w3 = w4 = 0 contribute nothing).
-            coef = list(ring_coeffs(w[5]))
-            A = _eval_slots([self.cols["bl_0"]], coef, self.Q)
-            B = _eval_slots([self.cols["br_0"]], coef, self.Q)
-            C = _eval_slots([self.cols["bo_0"]], coef, self.Q)
-            A_hat = _eval_slots([self.cols["abl_0"]], coef, self.Q)
-            B_hat = _eval_slots([self.cols["abr_0"]], coef, self.Q)
-            C_hat = _eval_slots([self.cols["abo_0"]], coef, self.Q)
+            # witness on the blinded mid columns: in this toy the mid
+            # selectors vanish except for wire 5, whose column carries the
+            # ring element w5.  w5 multiplies the column through the GR
+            # multiplication matrix -- BOTH of its coefficients must be
+            # applied via _ring_mult (a single-slot combination would
+            # drop the second coefficient).  w3 = w4 = 0 contribute
+            # nothing (zero plaintext multiplier).
+            w5 = ring_from_pair(ring_coeffs(w[5]))
+            w0, w1 = ring_coeffs(w5)
+            A = _ring_mult(self.cols["bl_0"], w0, w1, self.Q)
+            B = _ring_mult(self.cols["br_0"], w0, w1, self.Q)
+            C = _ring_mult(self.cols["bo_0"], w0, w1, self.Q)
+            A_hat = _ring_mult(self.cols["abl_0"], w0, w1, self.Q)
+            B_hat = _ring_mult(self.cols["abr_0"], w0, w1, self.Q)
+            C_hat = _ring_mult(self.cols["abo_0"], w0, w1, self.Q)
 
             # D = h(s), D_hat = alpha_s h(s): h on the s-power columns.
             D = _ring_poly_mult([self.cols["one"], self.cols["s"],
@@ -870,10 +896,149 @@ def demo_cardiac_output(sv=70, hr=72):
 #    encoding_ring_mult.py instantiate the QRP over the ciphertext-
 #    component ring R_q, whose own multiplication gates do the
 #    arithmetic while the encoding stays linear-only (Stage A).
+#
+# The REPAIRED Demo 4 (`demo_vc_protocol`) below uses the generic
+# nine-wire engine over the split prime ciphertext ring, with the
+# returned ciphertext in the client's statement and verify-before-
+# decrypt; the hand-rolled two-layer construction that preceded it is
+# kept as `demo_parallel_consistency`, labelled a PARALLEL PLAINTEXT
+# CONSISTENCY DEMONSTRATION (it does not bind the encrypted result to
+# the proof).
 
 
-def demo_vc_protocol(sys_val=120, dia_val=90):
-    """End-to-end Section 7 flow for MAP = (Sys + 2*Dia) / 3 with the
+def demo_vc_protocol(sys_val=120, dia_val=90, seed=580):
+    """REPAIRED Demo 4: end-to-end Section 7 flow for
+    MAP = (Sys + 2*Dia) / 3 over the split prime ciphertext ring.
+
+    Architecture (the review's two-row example):
+
+      * the ciphertext ring IS the encoding's ring: CiphertextRing
+        with n=32, q = 72057594037928897 (a split prime, q = 1 mod 64)
+        and RegevParams(q, Q = 2^190 + 51, sigma=1).  The earlier
+        power-of-two q_bgv = 2^32 does not meet the ring's
+        CRT-prerequisite and is not used.
+      * ONE circuit over that ring, TWO multiplication-shaped gates
+        (one per ciphertext component): for i = 0, 1,
+            (ct_sys[i] + 2*ct_dia[i]) * ONE = ct_result[i].
+        Each "wire" is an ENTIRE ring polynomial (a BGV ciphertext
+        component), and the gate arithmetic happens on ring elements
+        -- no second plaintext layer is claimed.
+      * PUBLIC WIRES: ONE, BOTH retained input ciphertext pairs and
+        BOTH components of the returned ciphertext.  The intermediate
+        witness is EMPTY.
+      * EVENT ORDER: the client encrypts, the server evaluates AND
+        proves, the client reconstructs the statement from its OWN
+        retained material, VERIFIES the proof first (designated
+        verifier), and only then decrypts.
+      * DIVISION BY 3 stays LOCAL: 3 is a unit mod 256 (3*171 = 513 =
+        1 mod 256).  With Sys = 120, Dia = 90 the sum is 300, which
+        wraps to 300 mod 256 = 44 in the BGV plaintext window;
+        44 * 171 mod 256 = 100 is the exact integer quotient because
+        300 is divisible by 3.  In general this is MODULAR division:
+        a wrapped sum that is not divisible by 3 leaves only the
+        congruence solution.
+
+    Returns True when every acceptance check passes (explicit checks,
+    not asserts, so `python3 -O` cannot silently skip them)."""
+    from rinocchio.encoding_ring_mult import CiphertextRing
+    from rinocchio.nine_wire_circuit import Circuit, LinearForm
+    from rinocchio.nine_wire_proof import NineWireProver, NineWireSetup
+
+    t_bgv = 256
+    q, n = 72057594037928897, 32
+    Q = 2 ** 190 + 51
+    inv3 = pow(3, -1, t_bgv)
+    print(f"--- VC flow (Sec. 7, repaired Demo 4): "
+          f"MAP = (Sys + 2*Dia)/3, sys={sys_val}, dia={dia_val} ---")
+    print(f"    ciphertext ring: n={n}, q={q} (split prime); "
+          f"encoding: Q={Q}, sigma=1; BGV plaintext window t={t_bgv}")
+
+    # --- client: BGV keygen + encrypt the secret inputs -------------------
+    rng = pyrandom.Random(seed)
+    ring = CiphertextRing(q, n, rng)
+    bgv = BGVEncryption(BGVParams(t=t_bgv, q=q, n=n))
+    pk = bgv.keygen()["pk"]
+    sys_ct = bgv.encrypt(pk, sys_val % t_bgv)
+    dia_ct = bgv.encrypt(pk, dia_val % t_bgv)
+    print("client: BGV keygen (sk secret), encrypted sys/dia with pk; "
+          "both ciphertext pairs retained and sent to the server")
+
+    # --- verifier/CRS holder: the nine-wire circuit over the ring --------
+    gates = [(LinearForm({1 + i: 1, 3 + i: 2}),   # ct_sys[i] + 2*ct_dia[i]
+              LinearForm({0: 1}),                 # x ONE
+              LinearForm({5 + i: 1}))             # = ct_result[i]
+             for i in (0, 1)]
+    circuit = Circuit(
+        "map-linear", ["one", "s0", "s1", "d0", "d1", "o0", "o1"],
+        public_inputs=[0, 1, 2, 3, 4], public_outputs=[5, 6],
+        gates=gates, gate_points=None, ring=ring)
+    params = RegevParams(q=q, Q=Q, n=n, sigma=1, lin_coeffs=q)
+    setup = NineWireSetup(ring, circuit, params, rng)
+    prover = NineWireProver(setup.public_key())
+    verifier = setup.verification_key()
+    print("verifier: nine-wire CRS over the ciphertext ring (gate points "
+          "sampled, sk_enc kept secret)")
+
+    # --- server: BGV homomorphic eval + nine-element proof, NO secrets ----
+    result = bgv.add(sys_ct, bgv.scalar_mult(dia_ct, 2))
+    statement = dict(enumerate((one := (1,) + (0,) * (n - 1),
+                                *sys_ct, *dia_ct, *result)))
+    proof = prover.build_proof(statement, {}, zero_knowledge=True)
+    print("server: BGV homomorphic eval (add + scalar_mult) + proof via "
+          "the public proving key only (no sk_bgv, no sk_enc)")
+
+    # --- client: reconstruct the statement, VERIFY FIRST ------------------
+    # the statement is built from the client's OWN retained material:
+    # its ciphertexts, the returned ciphertext and the public ONE wire
+    client_statement = dict(enumerate(
+        (one, *sys_ct, *dia_ct, *result)))
+    checks = {"statement reconstructed locally":
+              client_statement == statement,
+              "proof verified BEFORE decryption":
+              verifier.open(client_statement).verify(proof)}
+    ok = all(checks.values())
+    for name, passed in checks.items():
+        print(f"client: {name}: {passed}")
+    if not ok:
+        return False
+
+    # --- client: decrypt only after the verify gate, then divide by 3 -----
+    pt = bgv.decrypt_all(result)
+    expected_t = (sys_val + 2 * dia_val) % t_bgv
+    ok = checks and pt[0] == expected_t
+    print(f"client: verified, then decrypted 3*MAP = {pt[0]} "
+          f"(= {sys_val + 2 * dia_val} mod {t_bgv}); check: {ok}")
+    if not ok:
+        return False
+    map_got = (inv3 * pt[0]) % t_bgv
+    raw_sum = sys_val + 2 * dia_val
+    exact = (raw_sum % 3 == 0) and map_got == (raw_sum // 3) % t_bgv
+    ok = map_got == (inv3 * expected_t) % t_bgv and (not exact
+                                                     or map_got ==
+                                                     (raw_sum // 3) % t_bgv)
+    print(f"client: MAP = {map_got}"
+          + (f" -- exact integer quotient {raw_sum // 3}"
+             if exact else
+             f" -- mod-{t_bgv} congruence solution (sum {raw_sum} not "
+             f"divisible by 3)")
+          + f"; check: {ok}")
+    if not ok:
+        return False
+    print("VC flow complete: encrypt -> homomorphic eval -> proof -> "
+          "reconstructed statement -> verify -> decrypt -> divide by 3")
+    return True
+
+
+def demo_parallel_consistency(sys_val=120, dia_val=90):
+    """PARALLEL PLAINTEXT CONSISTENCY DEMONSTRATION (the former Demo 4,
+    kept for comparison only -- it is NOT the VC flow): a parallel
+    BGV computation and a SNARK proof over separately Regev-ENCODED
+    plaintext words, with the encoding layer verifying the sum exactly
+    in the plaintext world.  It does NOT bind the encrypted result to
+    the proof (the verifier never receives ct_result), so it is not an
+    end-to-end verification -- see `demo_vc_protocol` for that.
+
+    End-to-end Section 7 flow for MAP = (Sys + 2*Dia) / 3 with the
     two-layer BGV + Regev architecture (Option B: q_enc = q_bgv = 2^32).
 
     Parameters:
@@ -909,7 +1074,8 @@ def demo_vc_protocol(sys_val=120, dia_val=90):
     q_enc, Q_enc, n_enc = 1 << 32, (1 << 127) - 1, 32
     inv3_t = pow(3, -1, t_bgv)
     inv3_q = pow(3, -1, q_enc)
-    assert (3 * inv3_t) % t_bgv == 1 and (3 * inv3_q) % q_enc == 1
+    if not ((3 * inv3_t) % t_bgv == 1 and (3 * inv3_q) % q_enc == 1):
+        raise ValueError("3 is not invertible in the plaintext/encoding rings")
     print(f"--- VC flow (Sec. 7, two-layer): MAP = (Sys + 2*Dia)/3, "
           f"sys={sys_val}, dia={dia_val} ---")
     print(f"    BGV: t={t_bgv}, q={q_bgv}, n={n_enc};  "
@@ -929,7 +1095,7 @@ def demo_vc_protocol(sys_val=120, dia_val=90):
     # the input words under the SAME sk the verifier will use for Dsk.
     enc_params = RegevParams(q=q_enc, Q=Q_enc, n=n_enc, depth=1)
     enc = RegevEncoding(enc_params, rng=pyrandom.Random(SEED_DEMO + 11))
-    enc.gen()                                    # sk_enc <- Z_q^n (shared)
+    enc.gen()                                    # sk_enc <- Z_Q^n (shared)
     e_sys = enc.encode(sys_val)
     e_dia = enc.encode(dia_val)
     print("client: Regev-encoded the same words (shared sk with verifier); "
@@ -1003,13 +1169,18 @@ def demo_vc_protocol(sys_val=120, dia_val=90):
     o_verifier = vals["A"] * pow(rv, -1, q_enc) % q_enc
     print(f"verifier: image={ok_image}, root={ok_root}, span={ok_span}, "
           f"alpha={ok_alpha} (Dsk with sk_enc; decoded o = {o_verifier})")
-    assert ok_image and ok_root and ok_span and ok_alpha
-    assert o_verifier == (sys_val + 2 * dia_val) % q_enc
+    if not (ok_image and ok_root and ok_span and ok_alpha):
+        raise ValueError(f"parallel consistency checks failed: image="
+                         f"{ok_image}, root={ok_root}, span={ok_span}, "
+                         f"alpha={ok_alpha}")
+    if o_verifier != (sys_val + 2 * dia_val) % q_enc:
+        raise ValueError("decoded o does not match the plaintext sum")
 
     # --- client: BGV-decrypt, then multiply by 1/3 to get MAP -------------
     got = bgv.decrypt(ct_result)[0]
     expected_t = (sys_val + 2 * dia_val) % t_bgv
-    assert got == expected_t, (got, expected_t)
+    if got != expected_t:
+        raise ValueError(f"BGV decryption {got} != expected {expected_t}")
     print(f"client: BGV-decrypted 3*MAP = {got} "
           f"(= {sys_val} + 2*{dia_val} = {sys_val + 2 * dia_val} "
           f"mod {t_bgv})")
@@ -1031,9 +1202,11 @@ def demo_vc_protocol(sys_val=120, dia_val=90):
              if exact else
              f" -- mod-{t_bgv} congruence solution (raw sum {raw_sum} "
              f"not divisible by 3, so no exact integer quotient)"))
-    assert map_got == map_expected
+    if map_got != map_expected:
+        raise ValueError(f"MAP {map_got} != expected {map_expected}")
     if exact:
-        assert map_got == map_exact % t_bgv
+        if map_got != map_exact % t_bgv:
+            raise ValueError("exact quotient check failed")
     print("VC flow complete: encrypt -> homomorphic eval -> SNARK proof "
           "-> designated verify -> decrypt -> divide by 3")
     return True
@@ -1112,6 +1285,9 @@ def run_demo(skip_fig2=False):
     vc_ok = demo_vc_protocol()
 
     print()
+    pc_ok = demo_parallel_consistency()
+
+    print()
     print("=== SUMMARY ===")
     if honest_ok is None:
         print(f"honest accepted:           UNEXECUTED ({reason})")
@@ -1121,12 +1297,14 @@ def run_demo(skip_fig2=False):
         print(f"forgery (random) accepted: {acc_i}/{N}")
         print(f"forgery (structured) acc.: {acc_ii}/{N}")
     print(f"cardiac output (CO=SV*HR):  {co_ok}")
+    print(f"VC demo (verified before decrypt): {vc_ok}")
+    print(f"parallel consistency demo:  {pc_ok}")
     # Success aggregation: a SKIPPED optional demonstration must not
     # cause failure -- Demo 1 only contributes a boolean when it
     # actually executes.  --no-fig2 is honored independently of Sage
     # availability; any demonstration that DOES run and fails still
     # forces a non-zero exit.
-    checks = [co_ok, vc_ok]
+    checks = [co_ok, vc_ok, pc_ok]
     if honest_ok is not None:
         checks += [honest_ok, tamper_rejected,
                    acc_i == 0, acc_ii == 0]

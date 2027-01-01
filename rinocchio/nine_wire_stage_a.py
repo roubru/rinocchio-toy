@@ -46,12 +46,15 @@ def stage_a_wires(ring, ct, ctp, out):
 
 def stage_a_setup(ring, enc_params, rng):
     """Build the Stage-A circuit on `ring` with freshly sampled gate
-    points and run NineWireSetup.  Returns the setup object."""
+    points and run NineWireSetup.  Point selection is the shared
+    ring-level sampler (pairwise unit differences per coordinate);
+    NineWireSetup makes its own circuit snapshot, so no mutation of
+    any template is involved.  Returns the setup object."""
     circuit = stage_a_circuit(ring, None)
-    circuit.gate_points = tuple(ring.sample_unit()
-                                for _ in range(circuit.n_gates))
-    return NineWireSetup(ring, circuit, enc_params, rng,
-                         gate_points=circuit.gate_points)
+    # let NineWireSetup sample the points itself: it snapshots them
+    # into its own compiled circuit, which is the object any identity
+    # check must be derived from
+    return NineWireSetup(ring, circuit, enc_params, rng)
 
 
 def stage_a_prover(pk):

@@ -2,8 +2,14 @@
 replacement for the identity encoding in rinocchio.py.
 
 Parameters Gamma = (q, Q, n, alpha):
-  q     : plaintext modulus (here 256, matching the GR(2^8,2) coefficient ring)
-  Q     : ciphertext modulus with gcd(q, Q) = 1 (here a 61-bit prime)
+  q     : plaintext modulus (here 256, matching the GR(2^8,2) coefficient ring);
+          ALL plaintext/ring elements and encoded plaintext coefficients are
+          represented in [0, q), and the noise e in [-16*sigma, 16*sigma]
+          (encoding_regev.noise_support) -- representatives documented at
+          _noise and in decode().
+  Q     : ciphertext modulus with gcd(q, Q) = 1 (here a 61-bit prime);
+          the secret key s and the ciphertext components a, c1 are in
+          [0, Q) (revised Sec. 7.2 alignment, format version 3)
   n     : LWE dimension
   alpha : noise ratio, sigma = Q * alpha
 
@@ -12,11 +18,14 @@ Encoding E_sk and decoding D_sk are DISTINCT functions of the secret
 sk: E_sk is the prover-side map producing a ciphertext (randomized,
 one-way without sk), D_sk is the verifier-side map recovering the
 plaintext:
-    Gen:    s <- Z_q^n,                          sk = s
+    Gen:    s <- Z_Q^n,                          sk = s
     E_sk(m): a <- Z_Q^n,  e <- chi_sigma(Z_q),
              C = (<a>, <a,s> + q*e + m)          (encoding, Esk in
                                                  encoding_regev terms)
     D_sk(C): m = (c1 - <a,s>) mod q              (decoding, Dsk)
+NOTE: the original 2021 Protocol Labs edition writes s <- Z_q^n; both
+editions' Sec. 7.2 key generator samples the secret in Z_Q^n.  This code
+follows the paper (s in [0, Q)); see docs/paper-mapping.md.
 The q-scaling of the noise makes decoding EXACT modulo q: the plaintext slot
 is m itself (unit-width window in Z_Q), so there is no rounding and no
 ambiguity.  Correctness under linear homomorphisms holds as long as the
@@ -45,10 +54,50 @@ Both are implemented via decode()/decode_all().
 
 import math
 import random
+import secrets as _secrets
+
+
+def default_rng():
+    """Dedicated TRUE-randomness source for key generation and encoding:
+    a FRESH CSPRNG draw per call (secrets.SystemRandom -- getrandbits over
+    the OS entropy pool), NOT a single os.urandom-seeded Random reused
+    across draws and NOT Python's global `random` module (which other code
+    may seed).  Tests and explicitly reproducible demos inject their own
+    seeded rng; the DEFAULT must be independent OS-backed randomness."""
+    return _secrets.SystemRandom()
 
 
 def _q_half(q):
     return (q + 1) // 2
+
+
+# ---------------------------------------------------------------------------
+# Shared noise sampler support (ONE definition used by _noise and by every
+# parameter/noise-budget computation, so the sampler and the budget can
+# never disagree)
+# ---------------------------------------------------------------------------
+
+NOISE_BERNOULLI = 64        # centered binomial: 64 Bernoulli trials each
+
+
+def noise_scale(sigma):
+    """Multiplier applied to the raw centered count (lo + hi) of two
+    NOISE_BERNOULLI-trial binomials to give a sample of approximate
+    std sigma.  This is a SCALE, not a hard bound."""
+    return 2.0 * sigma / (NOISE_BERNOULLI ** 0.5)
+
+
+def noise_support(sigma):
+    """HARD support bound on one _noise() sample: the raw count is in
+    [-64, 64], so |e| <= round(64 * scale) = 16*sigma for integer sigma.
+    Exact endpoints (+-16*sigma) are attained, e.g. by 128 ones."""
+    return int(round(NOISE_BERNOULLI * noise_scale(sigma)))
+
+
+def noise_var(sigma):
+    """Variance of one sample: Var(sum of two centered 64-trial
+    binomials) = 2*64/4, scaled by scale^2."""
+    return (NOISE_BERNOULLI / 2.0) * noise_scale(sigma) ** 2
 
 
 class RegevParams:
@@ -139,42 +188,50 @@ class LinearEvaluator:
 class RegevEncoding:
     """(Gen, Esk, Dsk, Eval, in_image) for the Regev-style encoding.
 
-    An optional `rng` can be injected for reproducible runs; by default the
-    global `random` module is used (unseeded, i.e. unpredictable)."""
+    An optional `rng` can be injected for reproducible runs (tests and
+    explicitly reproducible demos); the default is independent OS-backed
+    randomness (encoding_regev.default_rng, a fresh secrets.SystemRandom
+    draw per call) -- NOT Python's global `random` module, which other
+    code may seed."""
 
     def __init__(self, params: RegevParams, rng=None):
         self.p = params
         self.sk = None
-        self.rng = rng if rng is not None else random
+        self.rng = rng if rng is not None else default_rng()
 
     def _randrange(self, n):
         return self.rng.randrange(n)
 
     # -- Gen(1^kappa, Gamma) ---------------------------------------------------
     def gen(self):
-        # Paper: s <- Z_q^n (secret key over the plaintext ring, not Z_Q).
-        self.sk = [self._randrange(self.p.q) for _ in range(self.p.n)]
+        # Secret domain: s <- Z_Q^n, matching both paper editions' Sec.
+        # 7.2 key generator (the original 2021 edition wrote Z_q^n; that
+        # deviation is closed here).  Ring elements stay in [0, q) --
+        # only the secret and the serialized enc_sk entries live in
+        # [0, Q).  Format note: the verification package moved to
+        # version 3 for exactly this parser-side alignment; a v2 package
+        # (enc_sk in [0, q)) is not parseable by a v3 parser --
+        # regenerate instead.
+        self.sk = [self._randrange(self.p.Q) for _ in range(self.p.n)]
         return {"sk": self.sk}, {"n": self.p.n, "Q": self.p.Q}
 
     # -- noise: chi_sigma(Z_q) ---------------------------------------------------
     def _noise(self):
         # Centered binomial stand-in for chi_sigma(Z_q): sum of two
-        # scaled centered binomials.  std(Binomial(b, 1/2) centered) =
-        # sqrt(b)/2, so scaling each by 2*sigma/sqrt(b) gives std ~ sigma.
-        # The sample is a CENTERED integer in (-k*sigma, k*sigma) for a
-        # small constant k (k = 3 below): the paper samples e <- Z_q, but
-        # with sigma approaching q a signed centered sample keeps the
-        # accumulated noise sum_i c_i * q * e_i bounded by the parameter
-        # budget (a uniform e in [0, q) would contribute q*e ~ q^2 per
-        # term -- catastrophically larger -- and a positive e folded mod
-        # q destroys the noise bound entirely).
+        # scaled centered binomials.  The raw count is in [-64, 64] and
+        # the SHARED support calculation (encoding_regev.noise_support)
+        # turns it into the hard bound +-16*sigma for integer sigma;
+        # noise_scale is only the std-matching SCALE, never the bound.
+        # A signed centered sample keeps the accumulated noise
+        # sum_i c_i * q * e_i bounded by the parameter budget (a
+        # uniform e in [0, q) would contribute q*e ~ q^2 per term, and
+        # a positive e folded mod q destroys the noise bound entirely).
         sigma = self.p.sigma
-        b = 64
-        scale = 2.0 * sigma / (b ** 0.5)
+        b = NOISE_BERNOULLI
+        scale = noise_scale(sigma)
         lo = sum(self._randrange(2) for _ in range(b)) - b // 2
         hi = sum(self._randrange(2) for _ in range(b)) - b // 2
-        e = int(round((lo + hi) * scale))
-        return e
+        return int(round((lo + hi) * scale))
 
     # -- Esk(m):  C = (<a>, <a,s> + q*e + m mod Q) ------------------------------
     def encode(self, m):

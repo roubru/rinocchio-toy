@@ -69,8 +69,9 @@ def _setup_stack(ring, seed, gp_seed=None):
     rng = random.Random(seed)
     gates, _ix = stage_b_scalar_constraints(ring, m=M3, q_host=Q3)
     c9 = to_nine_wire_circuit(ring, gates)
-    gp = tuple(ring.sample_unit()
-               for _ in range(c9.n_gates)) if gp_seed is None else None
+    # shared ring-level sampler: pairwise unit differences per CRT
+    # coordinate (plain per-coordinate sampling can collide for small q)
+    gp = ring.sample_gate_points(c9.n_gates) if gp_seed is None else None
     params = RegevParams(q=Q3, Q=ENCQ, n=N3, depth=3, sigma=1,
                          lin_coeffs=Q3)
     setup = NineWireSetup(ring, c9, params, rng, gate_points=gp)
@@ -84,8 +85,7 @@ def stack(ring):
     # the module-scoped `circuit` fixture -- agrees with this setup
     gates, _ix = stage_b_scalar_constraints(ring, m=M3, q_host=Q3)
     probe = to_nine_wire_circuit(ring, gates)
-    gp_rng = random.Random(SEED + 99)
-    gp = tuple(ring.sample_unit() for _ in range(probe.n_gates))
+    gp = ring.sample_gate_points(probe.n_gates)
     setup, c9 = _setup_stack(ring, SEED, gp_seed=gp)
     bgv = BGVEncryption(BGVParams(t=T3, q=Q3, n=N3))
     bgv.keygen()
@@ -172,7 +172,7 @@ class TestCrossProcess:
         # the request carries the identity of the COMPILED proof
         # circuit from the client's OWN locally trusted setup
         payload = _payload(stack, pub_text, ct, ctp,
-                           sbc.stage_b_circuit_id(stack.c9),
+                           sbc.stage_b_circuit_id(stack.setup.circuit),
                            diagnostic=True)
         assert payload["public_package"] == pub_text
         env = dict(os.environ)
@@ -215,7 +215,7 @@ class TestCrossProcess:
         ct, ctp, resp, _stmt = _exec(ring, stack.pk, stack.bgv,
                                      stack.evk)
         payload = _payload(stack, pub_text, ct, ctp,
-                           sbc.stage_b_circuit_id(stack.c9))
+                           sbc.stage_b_circuit_id(stack.setup.circuit))
         assert payload["diagnostic"] is False
         env = dict(os.environ)
         # repo root: the child imports the rinocchio/benchmarks packages
@@ -230,7 +230,7 @@ class TestCrossProcess:
         # the normal response envelope: exactly payload + transport id
         assert set(got) == {"u", "z", "proof", "circuit_id"}
         # the echoed identity is the client's own compiled identity
-        assert got["circuit_id"] == sbc.stage_b_circuit_id(stack.c9)
+        assert got["circuit_id"] == sbc.stage_b_circuit_id(stack.setup.circuit)
         # acceptance succeeds without any diagnostic data: the client
         # builds its own authoritative statement from retained material
         out = _accept(stack, ct, ctp, got)
@@ -248,7 +248,7 @@ class TestCrossProcess:
                                     stack.evk)
         # diagnostic transmission is explicitly requested here
         payload = _payload(stack, pub_text, ct, ctp,
-                           sbc.stage_b_circuit_id(stack.c9),
+                           sbc.stage_b_circuit_id(stack.setup.circuit),
                            diagnostic=True)
         env = dict(os.environ)
         # repo root: the child imports the rinocchio/benchmarks packages
@@ -281,6 +281,38 @@ class TestCrossProcess:
             stack.vk, ring, ct, ctp, stack.evk, got["u"], z)
         from rinocchio.nine_wire_keys import parse_proof
         assert session.verify(parse_proof(got["proof"], Q3, N3, ENCQ))
+
+    def test_local_session_requires_derived_identifier(self, ring, stack):
+        """LOCAL-parse path: a session may not be opened with a
+        client-supplied circuit and no derived identifier (the
+        identifier must come from the client's own compiled circuit);
+        a matching (expected_id, circuit) pair is accepted."""
+        ct = stack.bgv.encrypt(stack.bgv.pk, 70)
+        ctp = stack.bgv.encrypt(stack.bgv.pk, 72)
+        resp = StageBServer(stack.pk, ring, ct, ctp,
+                            stack.evk).response(with_trace=True)
+        own_id = sbc.stage_b_circuit_id(stack.setup.circuit)
+        with pytest.raises(ValueError):
+            sbc.open_stage_b_client_session(
+                stack.vk, ring, ct, ctp, stack.evk,
+                [list(resp["u"][0]), list(resp["u"][1])],
+                [list(z) for z in resp["z"]],
+                circuit=stack.setup.circuit)
+        session = sbc.open_stage_b_client_session(
+            stack.vk, ring, ct, ctp, stack.evk,
+            [list(resp["u"][0]), list(resp["u"][1])],
+            [list(z) for z in resp["z"]],
+            circuit=stack.setup.circuit, expected_id=own_id)
+        assert session is not None
+        from rinocchio.nine_wire_circuit import stage_a_circuit
+        other = stage_a_circuit(ring, None)
+        other.gate_points = ring.sample_gate_points(other.n_gates)
+        with pytest.raises(ValueError):
+            sbc.open_stage_b_client_session(
+                stack.vk, ring, ct, ctp, stack.evk,
+                [list(resp["u"][0]), list(resp["u"][1])],
+                [list(z) for z in resp["z"]],
+                circuit=other, expected_id=own_id)
 
 
 # ---------------------------------------------------------------------------
@@ -659,13 +691,12 @@ class TestRejection:
         from rinocchio.nine_wire_circuit import stage_a_circuit
         ct, ctp, resp = base
         # the client's OWN trusted compiled circuit and its identity
-        own = stack.c9
+        own = stack.setup.circuit
         own_id = sbc.stage_b_circuit_id(own)
         assert sbc.circuit_ids_match(own_id, own)
         # a different compiled circuit instance
         other = stage_a_circuit(ring, None)
-        other.gate_points = tuple(ring.sample_unit()
-                                  for _ in range(other.n_gates))
+        other.gate_points = ring.sample_gate_points(other.n_gates)
         assert not sbc.circuit_ids_match(own_id, other)
         out = sbc.accept_stage_b(stack.vk, stack.ring, stack.bgv, ct,
                                  ctp, stack.evk, resp,
@@ -683,7 +714,7 @@ class TestRejection:
         resp = StageBServer(stack.pk, ring, ct, ctp,
                             stack.evk).response()
         got = _response_dict(resp)
-        got["circuit_id"] = sbc.stage_b_circuit_id(stack.c9)
+        got["circuit_id"] = sbc.stage_b_circuit_id(stack.setup.circuit)
         return ct, ctp, got
 
     def test_response_envelope_circuit_id_accepted(self, ring, stack,
@@ -694,12 +725,12 @@ class TestRejection:
         ct, ctp, got = self._base_with_id(ring, stack, base)
         # direct parse: the declared identity satisfies the contract
         u, z, _proof = sbc.parse_stage_b_response(
-            got, ring, expected_id=sbc.stage_b_circuit_id(stack.c9))
+            got, ring, expected_id=sbc.stage_b_circuit_id(stack.setup.circuit))
         assert len(u) == 2 and len(z) == 8
         out = sbc.accept_stage_b(stack.vk, stack.ring, stack.bgv, ct,
                                  ctp, stack.evk, got,
                                  expected_id=sbc.stage_b_circuit_id(
-                                     stack.c9))
+                                     stack.setup.circuit))
         assert out["accepted"] is True, out["reason"]
         assert out["decrypted"][0] == 5040
 
@@ -723,7 +754,7 @@ class TestRejection:
         out = sbc.accept_stage_b(stack.vk, stack.ring, stack.bgv, ct,
                                  ctp, stack.evk, got,
                                  expected_id=sbc.stage_b_circuit_id(
-                                     stack.c9))
+                                     stack.setup.circuit))
         assert out["accepted"] is False, declared
         assert out["decrypted"] is None
         assert "circuit" in out["reason"]
@@ -739,11 +770,11 @@ class TestRejection:
         with pytest.raises(ValueError, match="missing"):
             sbc.parse_stage_b_response(
                 got, ring,
-                expected_id=sbc.stage_b_circuit_id(stack.c9))
+                expected_id=sbc.stage_b_circuit_id(stack.setup.circuit))
         out = sbc.accept_stage_b(stack.vk, stack.ring, stack.bgv, ct,
                                  ctp, stack.evk, got,
                                  expected_id=sbc.stage_b_circuit_id(
-                                     stack.c9))
+                                     stack.setup.circuit))
         assert out["accepted"] is False and out["decrypted"] is None
 
     def test_envelope_identity_checked_without_circuit_argument(
@@ -752,7 +783,7 @@ class TestRejection:
         retained expected_id alone (no compiled circuit object
         needed); a mismatch is still refused before decryption."""
         ct, ctp, got = self._base_with_id(ring, stack, base)
-        want = sbc.stage_b_circuit_id(stack.c9)
+        want = sbc.stage_b_circuit_id(stack.setup.circuit)
         out = sbc.accept_stage_b(stack.vk, stack.ring, stack.bgv, ct,
                                  ctp, stack.evk, got, expected_id=want)
         assert out["accepted"] is True, out["reason"]
@@ -774,13 +805,12 @@ class TestRejection:
         # client's OWN trusted compiled circuit is a different instance
         from rinocchio.nine_wire_circuit import stage_a_circuit
         other = stage_a_circuit(ring, None)
-        other.gate_points = tuple(ring.sample_unit()
-                                  for _ in range(other.n_gates))
+        other.gate_points = ring.sample_gate_points(other.n_gates)
         out = sbc.accept_stage_b(stack.vk, stack.ring, stack.bgv, ct,
                                  ctp, stack.evk, got,
                                  circuit=other,
                                  expected_id=sbc.stage_b_circuit_id(
-                                     stack.c9))
+                                     stack.setup.circuit))
         assert out["accepted"] is False and out["decrypted"] is None
 
     def test_abstract_fingerprint_still_available(self, circuit):
@@ -808,8 +838,7 @@ class TestRejection:
         from rinocchio.nine_wire_circuit import stage_a_circuit
         ct, ctp, resp = base
         c_a = stage_a_circuit(ring, None)
-        c_a.gate_points = tuple(ring.sample_unit()
-                                for _ in range(c_a.n_gates))
+        c_a.gate_points = ring.sample_gate_points(c_a.n_gates)
         params = RegevParams(q=Q3, Q=ENCQ, n=N3, depth=3, sigma=1,
                              lin_coeffs=Q3)
         other = NineWireSetup(ring, c_a, params, random.Random(5))
@@ -1153,7 +1182,9 @@ def test_compiled_identity_matches_proving_package(stack):
     """The locally compiled circuit identity equals the identifier the
     corresponding serialized proving package declares."""
     import rinocchio.nine_wire_keys as nwk
-    own = nwk.circuit_identity(stack.c9)
+    # the client derives its expected identifier from the setup's
+    # COMPILED circuit (points attached, canonicalized)
+    own = nwk.circuit_identity(stack.setup.circuit)
     assert own == parse_circuit_identity(serialize_proving_key(stack.pk))
 
 
@@ -1163,7 +1194,7 @@ def test_proving_and_verification_packages_agree(stack):
     import rinocchio.nine_wire_keys as nwk
     pid = parse_circuit_identity(serialize_proving_key(stack.pk))
     vid = parse_circuit_identity(serialize_verification_key(stack.vk))
-    own = nwk.circuit_identity(stack.c9)
+    own = nwk.circuit_identity(stack.setup.circuit)
     assert pid == vid == own
 
 
@@ -1173,8 +1204,8 @@ def test_request_carries_compiled_identity_through_json(stack):
     import rinocchio.nine_wire_keys as nwk
     ct = stack.bgv.encrypt(stack.bgv.pk, 3)
     ctp = stack.bgv.encrypt(stack.bgv.pk, 5)
-    own = sbc.stage_b_circuit_id(stack.c9)
-    assert own == nwk.circuit_identity(stack.c9)
+    own = sbc.stage_b_circuit_id(stack.setup.circuit)
+    assert own == nwk.circuit_identity(stack.setup.circuit)
     req = sbc.StageBClientRequest(serialize_proving_key(stack.pk), Q3,
                                   N3, ENCQ, M3, ct, ctp, stack.evk, own)
     got = sbc.StageBClientRequest.from_obj(json.loads(req.to_json()))
@@ -1189,7 +1220,7 @@ def test_package_mismatched_identity_rejected(stack):
     client's expected identity is rejected by parse_proving_key."""
     import rinocchio.nine_wire_keys as nwk
     text = serialize_proving_key(stack.pk)
-    real = nwk.circuit_identity(stack.c9)
+    real = nwk.circuit_identity(stack.setup.circuit)
     # a perturbed expected identity is refused ...
     wrong = ("f" if real[0] != "f" else "e") + real[1:]
     with pytest.raises(ValueError, match="different circuit"):
@@ -1204,14 +1235,14 @@ def test_unrelated_package_rejected_by_identity(stack):
     from rinocchio.nine_wire_circuit import stage_a_circuit
     import rinocchio.nine_wire_keys as nwk
     c_a = stage_a_circuit(stack.ring, None)
-    c_a.gate_points = tuple(stack.ring.sample_unit()
-                            for _ in range(c_a.n_gates))
     params = RegevParams(q=Q3, Q=ENCQ, n=N3, depth=3, sigma=1,
                          lin_coeffs=Q3)
+    # let the setup sample the points itself (it may reject and retry);
+    # the identity is derived from the COMPILED circuit it snapshots
     other_setup = NineWireSetup(stack.ring, c_a, params,
                                 random.Random(5))
-    other_id = nwk.circuit_identity(c_a)
-    own_id = nwk.circuit_identity(stack.c9)
+    other_id = nwk.circuit_identity(other_setup.circuit)
+    own_id = nwk.circuit_identity(stack.setup.circuit)
     assert other_id != own_id
     # the unrelated package is refused under the client's own identity
     pub = serialize_proving_key(other_setup.public_key())
@@ -1294,7 +1325,7 @@ def test_envelope_circuit_id_consistency(stack):
     """The identifier the worker echoes is the client's OWN compiled
     identity, not something copied from an untrusted package."""
     import rinocchio.nine_wire_keys as nwk
-    own = nwk.circuit_identity(stack.c9)
+    own = nwk.circuit_identity(stack.setup.circuit)
     pair = ((0, 0), (0, 0))
     evk = ((tuple([0] * N3), tuple([0] * N3)),
            (tuple([0] * N3), tuple([0] * N3)))
@@ -1302,7 +1333,7 @@ def test_envelope_circuit_id_consistency(stack):
                                   pair, pair, evk, own)
     # worker echoes req.circuit_id; the client derives the same value
     # from its trusted compiled circuit
-    assert req.circuit_id == own == sbc.stage_b_circuit_id(stack.c9)
+    assert req.circuit_id == own == sbc.stage_b_circuit_id(stack.setup.circuit)
 
 
 # ---------------------------------------------------------------------------

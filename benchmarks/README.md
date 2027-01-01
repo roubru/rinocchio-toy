@@ -112,7 +112,11 @@ Stage B digit vectors would occupy **2,048 B raw** fixed-width — a
 ¹ Stage B: one window around the traced evaluation *including* the
 server-side witness/statement build and proof generation
 (`response(with_trace=True)`); diagnostics consume the same trace and
-add no timed work.
+add no timed work. Stage B's **payload conversion** (assembling the
+response dict and `serialize_proof` of the proof) runs between the
+server window and the framing window — same scope as Stage A's split
+phases, just reported inside its own single server-side interval
+rather than as separate rows.
 
 ## Serialized sizes (medians, n = 5; measured JSON text, not raw buffers)
 

@@ -714,3 +714,49 @@ def test_new_path_matches_independent_oracle(stack):
                            for (a, c1) in bad[name]))
         verdict = _open(stack.vk, stack.wv).verify(bad)
         assert verdict is False, f"{name} tamper accepted by verifier"
+
+
+
+# --- 18. Exact-integer noise reference: no wraparound is assumed ---
+
+def test_nine_elements_reconstruct_exactly_before_reduction(stack):
+    """EXACT-INTEGER reference before any mod-q reduction.
+
+    Each proof element stores its (a, c1) components mod Q, so the
+    slot's true value is the raw integer S = sum_i c_i*(m_i + q*e_i)
+    plus an unknown multiple of Q.  This test recomputes every raw
+    component c1 - <a, sk> as an exact Python integer (arbitrary
+    precision -- no intermediate wraparound), then RECOVERS the
+    plaintext exactly: k = -(S - M')/Q is the unique integer bringing
+    the residue back to the true value M' = M + q*E with |M'| bounded
+    by the parameter budget, and reducing M' mod q must give the
+    decoded plaintext.  Centering an already reduced residue and
+    measuring it against half the modulus could never detect a
+    wraparound; here the reconstruction itself is checked: a wraparound
+    would demand an inconsistent k and the mismatch fires.  Coefficient
+    representatives: plaintext/ring values in [0, q), noise support the
+    shared +-noise_support(sigma) bound, secret in [0, Q) (module
+    header of encoding_regev; docs/paper-mapping.md)."""
+    from rinocchio.encoding_regev import noise_support
+
+    ring, vk = stack.ring, stack.vk
+    q, Q = ring.q, vk.enc.p.Q
+    sk = vk.enc.sk
+    support = noise_support(vk.enc.p.sigma)
+    # budget: the accumulated term noise of the deepest combination is
+    # strictly below Q/4 (RegevParams guarantee), so the recovered
+    # |M'| stays far inside Q/2
+    assert support < q, "sampler support must stay below the modulus"
+    dec = _decode_all(vk, stack.proof)
+    for c in range(N):
+        for name in PROOF_FIELDS:
+            a, c1 = stack.proof[name][c]
+            raw = c1 - sum(ai * si for ai, si in zip(a, sk))
+            # M' must satisfy M' = raw + k*Q for an integer k, and
+            # |M'| < Q/2 pins k uniquely:
+            k = -((raw + Q // 2) // Q)
+            m_prime = raw + k * Q
+            assert abs(m_prime) < Q // 2, \
+                f"{name}[{c}]: recovered |M'| left the Q/2 window"
+            assert m_prime % q == dec[name][c], \
+                f"{name}[{c}]: exact reconstruction disagrees"

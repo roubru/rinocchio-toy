@@ -156,9 +156,14 @@ class BGVParams:
     """
 
     def __init__(self, t=256, q=1 << 32, n=32):
-        assert q > t, "modulus chain requires q > t"
-        assert t > 0 and n > 0
-        assert n & (n - 1) == 0, "n must be a power of 2 (X^n + 1)"
+        # explicit exceptions, NOT asserts: parameter guards must not
+        # disappear under `python3 -O`
+        if q <= t:
+            raise ValueError("modulus chain requires q > t")
+        if not (t > 0 and n > 0):
+            raise ValueError("t and n must be positive")
+        if n & (n - 1) != 0:
+            raise ValueError("n must be a power of 2 (X^n + 1)")
         self.t = t
         self.q = q
         self.n = n
@@ -198,7 +203,8 @@ def relin_layout(q, base_bits=8):
     leading slots then carry zero.  Callers must keep those padding
     slots zero (the Stage B circuit constrains them)."""
     base_bits = int(base_bits)
-    assert base_bits > 0
+    if base_bits <= 0:
+        raise ValueError("base_bits must be positive")
     m = (q - 1).bit_length()
     nd = m // base_bits + 1
     return 1 << base_bits, nd, m, nd * base_bits
@@ -226,6 +232,11 @@ class BGVEncryption:
     # -- KeyGen: s <-$ U {0,1}[X], a <-$ U R_q, e <-$ chi,
     #            pk = (a*s + t*e, -a) -------------------------------------
     def keygen(self):
+        # A fresh secret invalidates ANY relinearization key built under
+        # the previous one: the evk slots encrypt s^2 of the OLD s, so
+        # keeping them would silently corrupt every key switch.
+        self._evk = None
+        self._relin_base_bits = 8
         n, t, q = self.p.n, self.p.t, self.p.q
         self.sk = _uniform_vector(2, n)                      # s in {0,1}^n
         a = _uniform_vector(q, n)
@@ -258,8 +269,12 @@ class BGVEncryption:
     # public message s^2 * B^k.  The digit weight B^k is baked into the
     # slot message so the switch needs no per-digit rescaling.
     def relin_key(self, base_bits=8):
+        if self.sk is None:
+            raise RuntimeError("call keygen() before relin_key()")
         n, q, t = self.p.n, self.p.q, self.p.t
-        assert n < t, "s^2 coefficients (<= n) must be valid plaintexts"
+        if n >= t:
+            raise ValueError("s^2 coefficients (<= n) must be valid "
+                             "plaintexts: need t > n")
         B, nd, _m, _cov = relin_layout(q, base_bits)
         s2 = self._secret_square()          # SECRET SIDE: keygen only
         evk = []
@@ -321,10 +336,28 @@ class BGVEncryption:
         the fold that turns the 3-component tensor into a 2-component
         encryption of the product.  Public: takes no secret input."""
         _B, nd, _m, _cov = relin_layout(q, base_bits)
+        # exact shape validation: a short or malformed evaluation key
+        # must be REFUSED, never silently truncated (the old evk[:nd]
+        # accepted short lists and dropped the top digit slots)
+        if len(evk) != nd:
+            raise ValueError(
+                f"evaluation key has {len(evk)} slots but the layout "
+                f"for q={q}, base_bits={base_bits} requires exactly "
+                f"{nd}; call relin_key() with the current parameters")
+        for k, slot in enumerate(evk):
+            try:
+                a_k, b_k = slot
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"evaluation key slot {k} must be a (A_k, B_k) pair")
+            if len(a_k) != n or len(b_k) != n:
+                raise ValueError(
+                    f"evaluation key slot {k} must hold length-{n} "
+                    "polynomials")
         digs = _decompose_coeffs(d2, n, q, base_bits)
         c0 = list(d0)
         c1 = list(d1)
-        for k, (a_k, b_k) in enumerate(evk[:nd]):
+        for k, (a_k, b_k) in enumerate(evk):
             d_k = [digs[k][i] for i in range(n)]
             if not any(d_k):
                 continue
@@ -340,7 +373,11 @@ class BGVEncryption:
         followed by key switching (relinearization) back to two
         components, through the same public routines the Stage B proof
         exercises."""
-        assert self._evk is not None, "call relin_key() before multiply"
+        if self._evk is None:
+            raise RuntimeError(
+                "no current relinearization key: keygen() invalidates "
+                "the evaluation key -- call relin_key() again before "
+                "multiply()")
         n, q = self.p.n, self.p.q
         d0, d1, d2 = self.tensor_product(ct1, ct2, n, q)
         return self.relin_switch(d0, d1, d2, self._evk, n, q,
@@ -353,12 +390,14 @@ class BGVEncryption:
         A plain integer m is accepted as the constant-polynomial encoding
         (the trivial encoding kept for scalar readability)."""
         if isinstance(m, int):
-            assert 0 <= m < self.p.t, "plaintext must satisfy m < t (q > t > m)"
+            if not (0 <= m < self.p.t):
+                raise ValueError("plaintext must satisfy m < t (q > t > m)")
             return (m,) + (0,) * (self.p.n - 1)
         msg = tuple(m)
-        assert len(msg) == self.p.n, "message polynomial has n coefficients"
-        assert all(isinstance(x, int) and 0 <= x < self.p.t for x in msg), \
-            "message coefficients must be in Z_t"
+        if len(msg) != self.p.n:
+            raise ValueError("message polynomial has n coefficients")
+        if not all(isinstance(x, int) and 0 <= x < self.p.t for x in msg):
+            raise ValueError("message coefficients must be in Z_t")
         return msg
 
     # -- Enc: Enc_pk(m) = (c0, c1),

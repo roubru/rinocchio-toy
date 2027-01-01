@@ -352,7 +352,10 @@ def build_stack(ring, seed):
 
     t0 = time.perf_counter()
     ca = stage_a_circuit(ring, None)
-    ca.gate_points = tuple(ring.sample_unit() for _ in range(ca.n_gates))
+    # shared ring-level gate-point sampler (pairwise unit differences
+    # per CRT coordinate); the setups below snapshot the circuit, so no
+    # assignment to `ca`/`c9` is needed or performed
+    ca_gp = ring.sample_gate_points(ca.n_gates)
     timing["compile_stage_a_circuit"] = _elapsed(t0)
 
     t0 = time.perf_counter()
@@ -364,10 +367,10 @@ def build_stack(ring, seed):
                              lin_coeffs=Q3)
     t0 = time.perf_counter()
     sa_setup = NineWireSetup(ring, ca, enc_params, rng,
-                             gate_points=ca.gate_points)
+                             gate_points=ca_gp)
     timing["stage_a_crs_generation"] = _elapsed(t0)
     t0 = time.perf_counter()
-    gp = tuple(ring.sample_unit() for _ in range(c9.n_gates))
+    gp = ring.sample_gate_points(c9.n_gates)
     sb_setup = NineWireSetup(ring, c9, enc_params, rng, gate_points=gp)
     timing["stage_b_crs_generation"] = _elapsed(t0)
 
@@ -774,8 +777,10 @@ def main(argv=None):
                          "extra untimed pass and a diagnostic-response "
                          "size sample")
     ap.add_argument("--zk", action="store_true",
-                    help="also measure the zero-knowledge proving mode "
-                         "vs the plain mode (extra untimed pass)")
+                    help="also measure the algebraic proof blinding "
+                         "(zero_knowledge) mode vs the plain mode "
+                         "(extra untimed pass); --zk is a historical "
+                         "alias, no zero-knowledge guarantee applies")
     args = ap.parse_args(argv)
     if args.reps < 1:
         ap.error("--reps must be >= 1")

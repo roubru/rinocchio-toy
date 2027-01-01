@@ -193,12 +193,15 @@ class GenericQRP:
     """
 
     def __init__(self, ring: CiphertextRing, circuit: Circuit, rng=None):
-        import random as _random
+        from rinocchio.encoding_regev import default_rng
         self.ring = ring
         self.circuit = circuit
-        self.rng = rng if rng is not None else _random
+        # independent OS-backed randomness by default; tests and
+        # reproducible demos inject a seeded rng
+        self.rng = rng if rng is not None else default_rng()
         g = circuit.gate_count()
-        assert g >= 1
+        if g < 1:
+            raise ValueError("circuit must have at least one gate")
         self.g = g
         self.points = list(range(g))          # scalar gate points 0..g-1
         # Pairwise differences of distinct scalars in [0, g) are nonzero
@@ -216,10 +219,14 @@ class GenericQRP:
                 if k != j:
                     d = d * ((j - k) % ring.q) % ring.q
             self.lden.append(pow(d, -1, ring.q))
-        # P has R[X]-degree <= g-1 (V, W each of degree <= g-2 and Y of
-        # degree <= g-1), so the honest quotient H is constant in degree;
-        # keep one slack power as in the paper's Fig. 2.
-        self.max_h_degree = 1
+        # Ordinary quotient bound, derived (NOT hardcoded): V, W are
+        # wire selectors of degree <= g-1, so
+        # deg(V*W - Y) <= 2*(g-1), and T is monic of degree g; a
+        # nonzero quotient therefore has degree <= g - 2 (zero/absent
+        # when g <= 2).  One slack power covers the blinding terms
+        # (the paper's Fig. 2 slack), matching the main nine-wire
+        # Circuit.max_quotient_degree convention.
+        self.max_h_degree = max(g - 2, 0)
         self.n_powers = self.max_h_degree + 2
 
     # -- assignment checks --------------------------------------------------
@@ -407,12 +414,22 @@ class GenericQRP:
                 add = [tuple((t * c) % q for c in coef) for t in self.T]
                 for j, t in enumerate(add):
                     rem[i + j] = poly_sub(rem[i + j], t, q)
+        else:
+            # deg P < deg T: the quotient is the ZERO polynomial, which
+            # must still be R[X]-shaped (one length-n ring tuple per
+            # X-degree) for callers that index coefficients.
+            quot = [(0,) * n]
+            rem = [poly_sub(row, [0], self.ring.q) if row else [0]
+                   for row in rem]
         return quot, rem, P, vwy
 
     def h_coeffs(self, a):
         """Quotient coefficients (the H that D = LC(Power, H_coeffs)
-        encodes), padded to the power-column count."""
+        encodes), PADDED with zero ring tuples to the power-column
+        count n_powers (the documented padding contract)."""
         H, rem, _, _ = self.quotient(a)
+        while len(H) < self.n_powers:
+            H = H + [(0,) * self.ring.n]
         return H
 
     def tau(self, rng=None):

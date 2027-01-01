@@ -35,12 +35,17 @@ from rinocchio.nine_wire_circuit import Circuit, LinearForm
 from rinocchio.nine_wire_proof import (PROOF_FIELDS, SIDES, Interp, NineWireProver,
                              NineWirePublicKey, NineWireVerificationKey)
 
-# version 2: adds the public `beta` field and the zero-knowledge CRS
-# columns (Tblind[side] = E(r_side * T(tau)),
-# TblindHat[side] = E(alpha_side * r_side * T(tau)), paper Sec. 5.1);
-# version 1 packages remain parseable
+# version 2: adds the public `beta` field and the algebraic proof
+# blinding CRS columns (Tblind[side] = E(r_side * T(tau)),
+# TblindHat[side] = E(alpha_side * r_side * T(tau)), paper Sec. 5.1).
+# VERSION 3 (verification package): `enc_sk` entries are aligned with
+# BOTH paper editions' Sec. 7.2 key generator and sampled in [0, Q)
+# (RegevEncoding.gen) instead of [0, q); ring elements stay in [0, q).
+# VERSION 2 PACKAGES ARE *NOT* PARSEABLE: both parsers require an exact
+# version match and an exact key allowlist, so a v2 (or v1) package is
+# refused with "unsupported version" -- regenerate keys instead.
 NINE_WIRE_PROVING_FORMAT_VERSION = 2
-NINE_WIRE_VERIFICATION_FORMAT_VERSION = 1
+NINE_WIRE_VERIFICATION_FORMAT_VERSION = 3
 _PROVING_MAGIC = "rinocchio-nine-wire-proving"
 _VERIFICATION_MAGIC = "rinocchio-nine-wire-verification"
 
@@ -166,9 +171,17 @@ def circuit_identity(circuit):
     h.update(b"\x00")
     # gate points belong to the compiled circuit: a package proved
     # against different interpolation points is a different circuit
-    # instance and must not answer for the same identifier
-    h.update(json.dumps([list(row) for row in circuit.gate_points],
-                        sort_keys=True).encode())
+    # instance and must not answer for the same identifier.  The
+    # identifier is canonicalized like the gate coefficients (unreduced
+    # or negative coefficient stores must not change it), and a circuit
+    # description WITHOUT points hashes the same as one whose points
+    # are attached later by the setup: the identity is decided by the
+    # setup, which validates and snapshots the points into its own
+    # circuit -- a client that compiles a trusted description must
+    # derive its expected identifier from the setup's compiled copy.
+    q = circuit._ring.q
+    rows = [[c % q for c in row] for row in circuit.gate_points]
+    h.update(json.dumps(rows, sort_keys=True).encode())
     return h.hexdigest()[:16]
 
 
@@ -420,7 +433,11 @@ def parse_verification_key(text, q, n, Q):
         "verification package", require_all=True)
     _check_params(d, _VERIFICATION_MAGIC,
                   NINE_WIRE_VERIFICATION_FORMAT_VERSION, q, n, Q)
-    for name in ("enc_sk", "tau", "r_v", "r_w", "r_y"):
+    # enc_sk lives in [0, Q): the Regev secret is sampled over Z_Q (both
+    # paper editions' Sec. 7.2; aligned in verification format v3).  Ring
+    # elements (tau, r_v, r_w, r_y) stay in [0, q).
+    _check_int_list(d["enc_sk"], n, 0, Q - 1, "enc_sk")
+    for name in ("tau", "r_v", "r_w", "r_y"):
         _check_int_list(d[name], n, 0, q - 1, name)
     for name in ("alpha_v", "alpha_w", "alpha_y", "alpha_h", "beta"):
         _check_int(d[name], 0, q - 1, name)

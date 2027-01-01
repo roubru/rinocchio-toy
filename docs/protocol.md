@@ -16,7 +16,7 @@ Parameters `Γ = (q, Q, n)`, per
 
 | Function | Definition |
 |---|---|
-| `Gen` | `s ←$ Z_q^n` — the secret key, verifier only |
+| `Gen` | `s ←$ Z_Q^n` — the secret key, verifier only (both paper editions' §7.2; the original `Z_q^n` variant was closed in verification format v3) |
 | `E_sk(m)` | `a ←$ Z_Q^n`, `e ←$ chi`; `C = (a, <a,s> + q·e + m)` over `Z_Q` |
 | `D_sk(C)` | `m = (c1 − <a,s>) mod q` — exact, no rounding |
 | `Eval` | `Σ_i c_i·C_i = Enc(Σ_i c_i·m_i)` for plain `c_i ∈ Z_Q` — the l-linear homomorphism; **no multiplication of two encodings exists** |

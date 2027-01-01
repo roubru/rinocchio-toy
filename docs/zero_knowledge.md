@@ -1,11 +1,21 @@
-# Zero-knowledge mode of the nine-element Rinocchio proof
+# Optional algebraic proof blinding of the nine-element Rinocchio proof
 
-This document describes the zero-knowledge (ZK) mode of the
-nine-element SNARK in
+This document describes the optional **algebraic proof blinding** mode
+of the nine-element SNARK in
 [../rinocchio/nine_wire_proof.py](../rinocchio/nine_wire_proof.py)
-(`build_proof(..., zero_knowledge=True)`), how it maps to
-Sec. 5.1 of the paper (ePrint 2021/322, Fig. 2), and what its security
-level actually is on this toy parameter set.
+(`build_proof(..., zero_knowledge=True)`; the `zero_knowledge` keyword
+and the `--zk` flag are kept as an alias of the blinding name), how it
+maps to Sec. 5.1 of the paper (ePrint 2021/322, Fig. 2), and what its
+security level actually is on this toy parameter set.
+
+**This implementation establishes no zero-knowledge or soundness
+guarantee.** The blinding adds algebraic randomization to the proof
+elements; uniform decoded side values under ideal draws and unit
+multipliers do not establish simulation of the complete encoded
+transcript, and designated verification alone does not determine the
+type of zero knowledge. The revised paper's Theorem 4 gives a
+statistical simulation argument under its construction; that argument
+is not reproduced or verified here.
 
 Scope reminder: toy parameters (`n = 4` CRT coordinates, small `q`,
 small noise). Nothing here is a security proof or a performance
@@ -104,23 +114,27 @@ Both deviations keep the verifier **unchanged** and keep every added
 term carrying the `T(tau)` factor, i.e. the paper's divisibility claim
 holds verbatim.
 
-## Security level: computational, not statistical
+## Security level: no guarantee is established here
 
 Because `T(tau)` is a **unit** in every coordinate (`tau` avoids every
 gate point, so `T(tau) ≠ 0` mod `q`), each blinded side plaintext
 honest + `δ_side · r_side · T(tau)` is a **uniform** independent ring
-element for uniform `δ_side`. Hence the decoded `A', B', C'` plaintexts
-are computationally indistinguishable from random under the semantic
-security of the Regev encoding.
+element for uniform `δ_side`. That observation covers the decoded side
+values only: it does NOT establish simulation of the complete encoded
+transcript (the LWE samples inside the encodings, the interaction with
+the other proof elements and the CRS-derived terms), and no semantic-
+security claim about the toy encoding is inferred from small toy
+experiments.
 
-But this is **not statistical** zero-knowledge: the designated verifier
-holds `sk`, `tau`, and `T(tau)`, and can always re-check the scaled
-quotient identity. A simulator that fakes the proof from random values
-cannot fool *this* verifier without the decoding key. So the ZK claim
-here is the paper's — indistinguishability under chosen statement
-against an adversary **without** the verification key — and it relies
-on the encoding scheme's security, which on these toy parameters is
-illustrative only.
+The designated verifier holds `sk`, `tau`, and `T(tau)`, and can always
+re-check the scaled quotient identity; designated verification alone
+does not determine the type of zero knowledge. Whether any
+indistinguishability or simulation property holds for this
+construction on these parameters is **not analyzed here**. The revised
+paper's Theorem 4 gives a statistical simulation argument under its
+construction; this repo neither reproduces nor verifies it, and the
+name `zero_knowledge` in the API is a historical alias of the
+blinding flag, not a security claim.
 
 ## Parameter note (`K_bound`)
 

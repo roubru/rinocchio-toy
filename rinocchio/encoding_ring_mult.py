@@ -142,6 +142,11 @@ def is_prime(q):
         d //= 2
         r += 1
     for a in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        # a base >= q carries no information (a % q == 0 makes every
+        # powering 0), so it must be SKIPPED: without this, q = 17 was
+        # declared composite because the base-17 witness never runs.
+        if a % q == 0:
+            continue
         x = pow(a, d, q)
         if x in (1, q - 1):
             continue
@@ -181,12 +186,20 @@ class CiphertextRing:
     0 at the other roots (used only to embed scalars as units)."""
 
     def __init__(self, q, n, rng=None):
-        assert is_prime(q), "ciphertext modulus must be prime"
-        assert q % (2 * n) == 1, "q = 1 (mod 2n) for full splitting"
-        assert n & (n - 1) == 0 and n >= 2
+        # explicit exceptions, not asserts: ring prerequisites must not
+        # silently disappear under `python3 -O`
+        if not is_prime(q):
+            raise ValueError("ciphertext modulus must be prime")
+        if q % (2 * n) != 1:
+            raise ValueError("q = 1 (mod 2n) for full splitting")
+        if not (n & (n - 1) == 0 and n >= 2):
+            raise ValueError("n must be a power of 2 >= 2")
         self.q = q
         self.n = n
-        self.rng = rng if rng is not None else random
+        # independent OS-backed randomness by default (fresh CSPRNG per
+        # draw); tests and reproducible demos inject a seeded rng
+        from rinocchio.encoding_regev import default_rng
+        self.rng = rng if rng is not None else default_rng()
         g = 2
         while True:
             x = pow(g, (q - 1) // (2 * n), q)
@@ -290,6 +303,91 @@ class CiphertextRing:
         coords = [val % self.q] + [self.rng.randrange(1, self.q)
                                    for _ in range(self.n - 1)]
         return self.lift_crt(coords)
+
+    # -- gate-point selection and validation (the SINGLE definition,
+    #    shared by NineWireSetup, Stage A, Stage B, the demos and the
+    #    benchmarks) -----------------------------------------------
+    def sample_gate_points(self, g):
+        """g pairwise-distinct gate points with pairwise UNIT
+        differences.  Per CRT coordinate a random element can collide
+        with another point's coordinate (probability g/q per pair), so
+        rejection sampling retries until all n coordinate columns are
+        pairwise distinct."""
+        pts = []
+        coord_sets = [set() for _ in range(self.n)]
+        while True:
+            pt = self.sample_unit()
+            coords = self.crt_coords(pt)
+            if all(v not in cs for v, cs in zip(coords, coord_sets)):
+                pts.append(pt)
+                for v, cs in zip(coords, coord_sets):
+                    cs.add(v)
+                if len(pts) == g:
+                    return tuple(pts)
+
+    def default_gate_points(self, g):
+        """Deterministic default for a ring that fully splits mod the
+        chosen q: the constant polynomials 0, 1, ..., g-1 (a scalar is
+        invertible mod q whenever it is nonzero, and distinct scalars
+        give pairwise-difference units).  Requires the ring to be a
+        split prime ring: all n CRT coordinates of a constant equal the
+        constant itself, so coordinates can coincide for non-split
+        rings -- check per coordinate, do not assume."""
+        if g > self.q - 1:
+            raise ValueError("not enough distinct scalar gate points")
+        pts = tuple((k,) + (0,) * (self.n - 1) for k in range(g))
+        for pt in pts:
+            self.validate_gate_point(pt)
+        # pairwise unit differences: distinct scalars in [0, q) differ
+        # by a nonzero scalar, which is a unit
+        self.validate_gate_points(pts)
+        return pts
+
+    def default_tau(self, gate_points):
+        """A unit secret point outside the public gate points in EVERY
+        coordinate, so T(tau) = prod_g (tau - r_g) is a unit: every
+        coordinate value must avoid every gate coordinate value AND be
+        nonzero.  Random with retry; deterministic under an injected
+        seeded rng."""
+        gp_coords = [self.crt_coords(gp) for gp in gate_points]
+        bad = [set(col) | {0} for col in zip(*gp_coords)]
+        while True:
+            coords = [self.rng.randrange(1, self.q) for _ in range(self.n)]
+            if all(v not in bad[c] for c, v in enumerate(coords)):
+                return self.lift_crt(coords)
+
+    def validate_gate_point(self, pt):
+        """A usable gate point is a UNIT (all n CRT coordinates
+        nonzero); check it per coordinate, never by assumption."""
+        coords = self.crt_coords(pt)
+        for c, v in enumerate(coords):
+            if v == 0:
+                raise ValueError(
+                    f"gate point has zero CRT coordinate {c}: not a unit")
+        return coords
+
+    def validate_gate_points(self, gate_points):
+        """Validate a full gate-point list: one point per gate, each
+        coordinate column pairwise distinct (equivalently every
+        pairwise difference a unit of R).  Raises ValueError listing
+        the failing gate pair and coordinate."""
+        for g, pt in enumerate(gate_points):
+            if len(pt) != self.n:
+                raise ValueError(
+                    f"gate point {g} must have n={self.n} coefficients")
+            self.validate_gate_point(pt)
+        coord_cols = [self.crt_coords(pt) for pt in gate_points]
+        for c in range(self.n):
+            seen = {}
+            for g, col in enumerate(coord_cols):
+                v = col[c]
+                if v in seen:
+                    raise ValueError(
+                        f"gate points {seen[v]} and {g} are not "
+                        f"pairwise-distinct in CRT coordinate {c} "
+                        "(difference is not a unit)")
+                seen[v] = g
+        return coord_cols
 
     def lift_crt(self, coords):
         """Inverse CRT: coefficient vector of the element with the given

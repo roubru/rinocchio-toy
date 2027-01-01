@@ -332,9 +332,10 @@ def test_divmod_edge_cases(ring):
 def test_power_columns_and_tau(ring):
     c = stage_a_tensor_circuit(ring)
     qrp = GenericQRP(ring, c)
-    # P has degree <= g-1 in R[X], so the honest quotient is constant;
-    # the power columns keep one slack power (Fig. 2 of the paper).
-    assert qrp.max_h_degree == 1
+    # The ordinary quotient bound is derived: deg(V*W - Y) <= 2*(g-1)
+    # and deg T = g, so a nonzero quotient has degree <= g - 2 (the
+    # circuit_qrp.GenericQRP contract).
+    assert qrp.max_h_degree == max(qrp.g - 2, 0)
     assert qrp.n_powers == qrp.max_h_degree + 2
     x = qrp.tau(rng=random.Random(7))
     assert x not in qrp.points

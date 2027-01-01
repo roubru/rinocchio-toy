@@ -28,7 +28,13 @@ Everything the client contributes to acceptance lives here:
   not part of generic acceptance;
 * `StageBClientRequest` / `stage_b_server_worker`, the data-only payload
   the proving subprocess consumes and the worker that runs from it with
-  nothing but the serialized public package.
+  nothing but the serialized public package.  TWO response formats and
+  two acceptance paths stay distinct: the LOCAL-PAYLOAD path parses the
+  bare three-field payload (`open_stage_b_client_session`, no
+  envelope), while the SUBPROCESS path always carries the transport
+  envelope: a `circuit_id` the CLIENT derives from its own trusted
+  compiled circuit and puts on the request, and which the response must
+  DECLARE back (`split_stage_b_envelope` + `_check_envelope_identity`).
 
 The client never holds the BGV secret key for verification: only
 `decrypt_accepted_pair` (explicitly separated) does.
@@ -200,7 +206,21 @@ def open_stage_b_client_session(vkey, ring, ct, ctp, evk, u, z,
     refusing a response that is not meant for `circuit` (the `circuit`
     must be the client's OWN locally trusted COMPILED proof circuit;
     identification only -- the trust decision stays with the
-    client)."""
+    client).
+
+    LOCAL-PAYLOAD PATH ONLY (the in-process session this returns never
+    crosses a transport; the response-envelope identity checks in
+    `_check_envelope_identity` belong to the SUBPROCESS path): when a
+    circuit identifier is to be enforced, it must be derived from the
+    client's trusted compiled circuit -- supplying `circuit` without
+    `expected_id` is refused here (it would silently skip identifier
+    enforcement); the subprocess path constructs the request identifier
+    from the client's own compiled circuit for the same reason."""
+    if circuit is not None and expected_id is None:
+        raise ValueError("circuit identifier required: derive "
+                         "expected_id from the client's own compiled "
+                         "circuit (stage_b_circuit_id) instead of "
+                         "supplying a circuit with no identifier")
     if expected_id is not None and circuit is not None:
         if not circuit_ids_match(expected_id, circuit):
             raise ValueError("circuit identifier mismatch: statement "

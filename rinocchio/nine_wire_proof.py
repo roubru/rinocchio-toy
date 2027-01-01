@@ -101,21 +101,37 @@ Blinding injection (documented in docs/zero_knowledge.md):
   row is computed in full plaintext and encoded through the ordinary
   Power columns; no extra CRS column is required.
 
-Security level: since T(tau) is a UNIT per coordinate (tau avoids
-every gate point), the blinded side evaluations are uniform
-independent ring elements, so the decoded proof plaintexts are
-computationally indistinguishable from random under the Regev
-encoding's semantic security -- but NOT statistically: the designated
-verifier holds T(tau) and can always check the identity.  Zero-
-knowledge here is therefore COMPUTATIONAL, not statistical (cf.
-docs/zero_knowledge.md).
+Security level: this feature is OPTIONAL ALGEBRAIC PROOF BLINDING.
+Since T(tau) is a UNIT per coordinate (tau avoids every gate point),
+uniform decoded side values follow under ideal draws and unit
+multipliers -- but that observation does NOT establish simulation of
+the complete encoded transcript, designated verification alone does
+not determine the type of zero knowledge, and this implementation
+ESTABLISHES NO ZERO-KNOWLEDGE OR SOUNDNESS GUARANTEE (cf.
+docs/zero_knowledge.md; the revised paper's Theorem 4 gives a
+statistical simulation argument under ITS construction, which is not
+reproduced or verified here).
 """
 
+import copy
 import random
 
-from rinocchio.encoding_regev import LinearEvaluator, RegevParams, RegevEncoding
+from rinocchio.encoding_regev import (LinearEvaluator, RegevParams,
+                                      RegevEncoding, default_rng,
+                                      noise_support)
 from rinocchio.encoding_ring_mult import (CiphertextRing, poly_add, poly_mul,
                                 poly_scale)
+
+
+def _circuit_snapshot(circuit, gate_points):
+    """A deep copy of `circuit` carrying THESE gate points, with any
+    cached interpolation table cleared, so a setup never mutates the
+    caller's shared template and never reuses another setup's cached
+    Lagrange data."""
+    snap = copy.deepcopy(circuit)
+    snap.gate_points = tuple(gate_points)
+    snap._interp = None
+    return snap
 
 # The nine proof element names, in the fixed field order used by the
 # typed API and by the serialized packages.
@@ -177,8 +193,10 @@ class Interp:
                     for c in range(self.n)]
         self.basis = []
         for c in range(self.n):
-            assert len(set(self.pts[c])) == self.g, \
-                "gate points must be distinct in every coordinate"
+            # explicit exceptions, not asserts (must hold under -O)
+            if len(set(self.pts[c])) != self.g:
+                raise ValueError("gate points must be distinct in "
+                                 f"every coordinate (coordinate {c})")
             row = []
             for i in range(self.g):
                 num = [1]
@@ -189,7 +207,9 @@ class Interp:
                 for j in range(self.g):
                     if j != i:
                         den = den * (self.pts[c][i] - self.pts[c][j]) % self.q
-                assert den % self.q, "interpolation difference not a unit"
+                if den % self.q == 0:
+                    raise ValueError("interpolation difference not a "
+                                     f"unit (coordinate {c})")
                 row.append(poly_scale(num, pow(den, -1, self.q), self.q))
             self.basis.append(row)
         # selector polynomial coefficient rows per (side, wire, coord)
@@ -246,41 +266,68 @@ class NineWireSetup:
     """
 
     def __init__(self, ring, circuit, enc_params, rng, gate_points=None):
-        assert isinstance(ring, CiphertextRing)
+        if not isinstance(ring, CiphertextRing):
+            raise ValueError("ring must be a CiphertextRing")
         self.ring = ring
-        self.rng = rng if rng is not None else random
+        # independent OS-backed randomness by default (fresh CSPRNG per
+        # draw); tests and reproducible demos inject a seeded rng
+        self.rng = rng if rng is not None else default_rng()
+        # THIS setup's own circuit snapshot: the caller's template must
+        # never be mutated (two setups from one template would
+        # otherwise overwrite each other's gate points and corrupt any
+        # key packages already built from the first).  A fresh object
+        # also drops any cached interpolation table (_interp), so the
+        # snapshot's Lagrange data is built from ITS OWN points only.
         if gate_points is None:
-            gate_points = tuple(ring.sample_unit()
-                                for _ in range(circuit.n_gates))
-        circuit.gate_points = tuple(gate_points)
-        self.circuit = circuit
-        self.gate_points = circuit.gate_points
+            gate_points = ring.sample_gate_points(circuit.n_gates)
+        else:
+            gate_points = tuple(tuple(int(c) for c in gp)
+                                for gp in gate_points)
+            # canonicalize to coefficient vectors mod q: a point may
+            # arrive in any congruent representation (CRT coords or
+            # unreduced coefficients), and the snapshot, the identity
+            # hash and the Lagrange table must all see ONE row
+            gate_points = tuple(ring.crt_coords(gp) for gp in gate_points)
+            # explicit points are validated BEFORE any sampling, so an
+            # impossible choice is rejected, never silently worked
+            # around
+            ring.validate_gate_points(gate_points)
+        self.circuit = _circuit_snapshot(circuit, gate_points)
+        self.gate_points = self.circuit.gate_points
         self.enc = RegevEncoding(enc_params, rng=self.rng)
-        self.enc.gen()                        # sk_enc <- Z_q^n (verifier)
-        self.interp = Interp(circuit)
+        self.enc.gen()                        # sk_enc <- Z_Q^n (verifier)
+        self.interp = Interp(self.circuit)
         # secret point, sampled SEPARATELY from the public gate points
         self.tau = self._sample_tau()
         # blinding units and the derived r_y
         self.r_v = ring.sample_unit()
         self.r_w = ring.sample_unit()
         self.r_y = ring.mul(self.r_v, self.r_w)
-        # Window bound for the blinding factors.  A proof element is a
-        # combination of at most K encoded slots with coefficients < q,
-        # so its centered integer is bounded by K * q * factor * (q*E + q)
-        # with |e| <= E for the encoding noise; requiring that inside
-        # Q/2 gives factor < Q / (2 * K * q^2 * (q*E + q)).
-        # The zero-knowledge variant (paper Sec. 5.1) adds at most
-        # THREE blinded columns per proof element (one Tblind[side] per
-        # side, coefficient delta_side < q), so the linear-combination
-        # depth grows by three at most.  The bound is enforced
-        # identically for both modes -- no parameter weakening.
+        # Window bound for the blinding factors, recomputed from the
+        # ACTUAL sampler support (never a stale hardcoded stand-in).
+        # A proof element is a combination of at most K encoded slots
+        # with plaintext coefficients < q, so the unreduced integer
+        # sum_i c_i (m_i + q e_i) is bounded by
+        #     K * q * (q * E + q)          with |e| <= E the sampler's
+        # hard support (encoding_regev.noise_support: 16*sigma for
+        # integer sigma, endpoints attained).  The blinding scale
+        # multiplies that window, so requiring
+        #     factor * K * q * (q * E + q) < Q / 2
+        # gives factor < Q / (2 * K * q * (q * E + q)).  The K bound
+        # covers the linear depth of BOTH proof modes: the zero-knowledge
+        # variant (paper Sec. 5.1) adds at most THREE blinded columns
+        # per proof element plus the F scaling of the same, and the
+        # +5 slack keeps the bound identical for both modes -- no
+        # parameter weakening.
         self.K_bound = (len(circuit.mid_wires) + 1
                         + circuit.power_degree() + 5)
-        self.noise_bound = 4                  # |e| <= 3 (binomial stand-in)
+        self.noise_bound = noise_support(enc_params.sigma)
         alpha_max = enc_params.Q // (
-            2 * self.K_bound * ring.q * ring.q
+            2 * self.K_bound * ring.q
             * (ring.q * self.noise_bound + ring.q))
-        assert alpha_max >= 1, "Q too small for window-safe blinding"
+        if alpha_max < 1:
+            raise ValueError("Q too small for window-safe blinding: "
+                             f"alpha_max = {alpha_max}")
         self.alpha_v = self._sample_factor(alpha_max)
         self.alpha_w = self._sample_factor(alpha_max)
         self.alpha_y = self._sample_factor(alpha_max)
@@ -290,25 +337,19 @@ class NineWireSetup:
 
     # -- sampling -------------------------------------------------------------
     def _sample_factor(self, alpha_max):
-        return self.rng.randrange(1, min(alpha_max, self.ring.q))
+        # explicit empty-range handling: randrange(1, 1) would raise
+        # ValueError from Python's random module with no context
+        hi = min(alpha_max, self.ring.q)
+        if hi < 2:
+            raise ValueError("blinding factor window is empty "
+                             "(alpha_max and q too small to admit a "
+                             "nonzero factor)")
+        return self.rng.randrange(1, hi)
 
     def _sample_tau(self):
         """A unit of R whose coordinate values avoid every gate point's
-        in that coordinate, so T(tau) != 0 coordinatewise."""
-        ring = self.ring
-        gate_coord_vals = [[ring.eval_at(gp, c) for gp in self.gate_points]
-                           for c in range(ring.n)]
-        while True:
-            coords = []
-            ok = True
-            for c in range(ring.n):
-                tv = self.rng.randrange(1, ring.q)
-                if tv in gate_coord_vals[c]:
-                    ok = False
-                    break
-                coords.append(tv)
-            if ok:
-                return ring.lift_crt(coords)
+        AND zero in that coordinate, so T(tau) != 0 coordinatewise."""
+        return self.ring.default_tau(self.gate_points)
 
     # -- encoding helpers -----------------------------------------------------
     def _enc_el(self, el):
@@ -432,8 +473,9 @@ class NineWirePublicKey:
         self.beta = beta
         # randomness for the prover-side zero-knowledge deltas; NOT
         # secret material -- a weak rng only weakens the prover's own
-        # randomization, never soundness
-        self.rng = rng if rng is not None else random
+        # randomization, never soundness.  Independent OS-backed
+        # randomness by default; tests/demos inject a seeded rng.
+        self.rng = rng if rng is not None else default_rng()
         # the SAME selector polynomials and target, from public data
         self.interp = Interp(circuit, n=ring_n)
         self.evaluator = LinearEvaluator(RegevParams(q=ring_q, Q=Q,
@@ -666,12 +708,16 @@ class NineWireProver:
 
         where V / W are the FULL statement polynomials of the
         left/right sides over every statement wire (the io part rides
-        along inside V(X) * T(X) / W(X) * T(X)).  The cross term
-        delta_v * delta_w * T(X) sits only on the v side because the
-        blinded v polynomial is V + delta_v T while w stays plain.
-        Because the prover knows all wire values and every selector
-        polynomial is public, H'' is computed in full PLAINTEXT -- no
-        CRS column beyond the Power columns is required."""
+        along inside V(X) * T(X) / W(X) * T(X)).  BOTH sides are
+        randomized: the blinded residual is
+        p'(X) = (V + d_v T)(W + d_w T) + ... - (Y + d_y T), whose
+        single cross term d_v d_w T follows by expanding the product
+        and dividing by T -- the code computes dv*(W + dw*T) + dw*V,
+        the same expansion with the d_v d_w T term factored onto the
+        v side.  Because the prover knows all wire values and every
+        selector polynomial is public, H'' is computed in full
+        PLAINTEXT -- no CRS column beyond the Power columns is
+        required."""
         q = self.pk.ring_q
         interp = self.pk.interp
         circuit = self.pk.circuit
@@ -830,11 +876,13 @@ class NineWireVerificationKey:
     secret point tau, the blinding units, the four independent alpha
     factors and beta.  Never given to the prover.
 
-    The PUBLIC-wire selector evaluations at tau (V_io, W_io, Y_io) are
-    precomputed here as the coordinate rows `io_coords[side][coord]`:
-    they depend only on the public statement, so verifying a proof is
-    O(n) per statement instead of O(|I| * n) per proof.  The circuit's
-    per-gate selector table is read only while building that row.
+    The wire selector POLYNOMIAL COEFFICIENTS are circuit-only data
+    (public wires x side x coordinate, each a degree <= g-1 row over
+    F_q), so they are cached ONCE per key at construction: a session
+    opening a statement only evaluates the cached rows at tau and
+    combines them with the statement's coordinate values -- it never
+    rescans the per-gate selector table (the earlier per-open
+    interpolation rescan scaled with the gate count).
     """
 
     def __init__(self, enc, ring, circuit, interp, tau, r_v, r_w, r_y,
@@ -852,6 +900,15 @@ class NineWireVerificationKey:
         self.alpha_y = alpha_y
         self.alpha_h = alpha_h
         self.beta = beta
+        # selector polynomial coefficient rows, cached ONCE per key:
+        # sel_poly[side][coord][wire_index] over the circuit's public
+        # wires (interpolation data depends only on the public circuit
+        # and gate points, never on a statement)
+        self._sel_poly = {
+            side: [[self.interp.selector_poly(side, k, c)
+                    for k in circuit.public_wires]
+                   for c in range(ring.n)]
+            for side in SIDES}
         # T(tau) per coordinate: the verifier's own, no gate replay
         self.tau_coords = [ring.eval_at(tau, c) for c in range(ring.n)]
         self.target_at_tau = [interp.target_at(c, self.tau_coords[c])
@@ -865,19 +922,16 @@ class NineWireVerificationKey:
         io_coords[side][coord] = sum_{k in I} a_k * sel_side_k(tau),
         for every coordinate.  `a_k` is the wire's CRT COORDINATE (its
         evaluation at root coord), matching the CRT presentation the
-        selector polynomials and the proof live in."""
+        selector polynomials and the proof live in.  Uses the key's
+        CACHED selector polynomial rows -- only the O(|I| * n * g)
+        evaluation-at-tau dot products depend on the statement."""
         ring, circuit = self.ring, self.circuit
         for w in circuit.public_wires:
             if w not in wire_values:
                 raise ValueError(f"missing public wire {w}")
         coords = {k: ring.crt_coords(wire_values[k])
                   for k in circuit.public_wires}
-        # selector polynomial COEFFICIENT rows: evaluate them per
-        # coordinate without building Lagrange data on every call
-        sel_poly = {side: [[self.interp.selector_poly(side, k, c)
-                            for k in circuit.public_wires]
-                           for c in range(ring.n)]
-                    for side in SIDES}
+        sel_poly = self._sel_poly
         out = {}
         for side in SIDES:
             row = []

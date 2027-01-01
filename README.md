@@ -3,28 +3,35 @@
 An educational, **honest-prover**, **designated-verifier** toy
 implementation of the Rinocchio SNARK from
 *"Rinocchio: SNARKs for Ring Arithmetic"*
-(Ganesh, Nitulescu, Soria-Vazquez — IACR ePrint 2021/322; the local
-`ganesh2021.pdf` is untracked), instantiated with the paper's Section 7
-building blocks: a linear-only Regev-style encoding plus an asymmetric
-BGV-style FHE layer. The point is to show that a **key-less server** can
-compute on encrypted data and attach a genuine Rinocchio proof that a
-client verifies **before** decrypting.
+(Chaya Ganesh, Anca Nitulescu, Eduardo Soria-Vazquez — original
+2021 Protocol Labs paper; revised edition IACR ePrint 2021/322; the
+local `ganesh2021.pdf` is untracked), instantiated with the paper's
+Section 7 building blocks: a linear-only Regev-style encoding plus an
+asymmetric BGV-style FHE layer. The point is to show that a **key-less
+server** can compute on encrypted data and attach a genuine Rinocchio
+proof that a client verifies **before** decrypting.
 
-The nine-element proof has an optional **zero-knowledge mode**
-(paper Sec. 5.1: per-proof uniform deltas enter the side elements and
-the quotient via the `Tblind` CRS columns) — computational ZK against
-adversaries without the verification key, not statistical, and not
-enabled in the demos by default
+The nine-element proof has an optional **algebraic proof blinding**
+mode (paper Sec. 5.1: per-proof uniform deltas enter the side elements
+and the quotient via the `Tblind` CRS columns; exposed as
+`zero_knowledge=True` / the `--zk` flag, kept as an alias). It adds
+algebraic randomization to the proof elements; this implementation
+**establishes no zero-knowledge or soundness guarantee** — uniform
+decoded side values under ideal draws and unit multipliers do not
+establish simulation of the complete encoded transcript, and
+designated verification alone does not determine the type of zero
+knowledge. The revised paper's Theorem 4 gives a statistical
+simulation argument under its construction, which is not reproduced or
+verified here. Not enabled in the demos by default
 ([docs/zero_knowledge.md](docs/zero_knowledge.md)).
 
 **Scope limits, stated up front.** Honest-prover only: no
 malicious-prover soundness analysis. Designated-verifier: verification
-needs the verifier's secret keys, which also means the ZK mode is
-**computational**, not statistical. **Toy parameters**: small
+needs the verifier's secret keys. **Toy parameters**: small
 dimensions and toy noise distributions — this demonstrates protocol
 data flow, not production security or performance. Stage B's
-relinearization circuit is a project extension, not a paper construction
-([docs/paper-mapping.md](docs/paper-mapping.md)).
+relinearization circuit is a local design choice, not a paper
+construction ([docs/paper-mapping.md](docs/paper-mapping.md)).
 
 ## Quick start (no Sage needed)
 
