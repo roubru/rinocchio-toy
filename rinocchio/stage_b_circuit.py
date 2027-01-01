@@ -60,8 +60,10 @@ hardcoded: `measure_stage_b_rows()` reports the measured breakdown and
 H degrees of powers: with g gates the per-coordinate selector
 polynomials are Lagrange interpolations of gate-point coefficients, so
 deg V, deg W <= g-1 and deg P <= 2g-2; deg T = g leaves the honest
-quotient H degree <= g-2.  The nine-wire Setup sizes its Power columns
-from circuit.power_degree() = g + (g-2) + 1 = 2g-1, never hardcoded.
+quotient H degree <= g-2.  The zero-knowledge blinding H'' = dv*W +
+dw*V + dv*dw*T - dy reaches degree (g-1) + g = 2g-1, so the nine-wire
+Setup sizes its Power columns from circuit.power_degree()
+= max(g-2, 2g-1) = 2g-1 (never hardcoded).
 
 Auxiliary public data (explicit tradeoff, spec Sec. 8): the eight
 transmitted digit vectors z_k are PUBLIC INPUTS to verification.  Both

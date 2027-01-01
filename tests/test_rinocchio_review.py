@@ -200,13 +200,98 @@ def test_demo1_honest_nonconstant_witness():
     assert demo.dsk_quadratic_root_detection(vs, u, proof)
 
 
+def test_demo1_secret_point_exceptional_set():
+    """Item 7: the secret CRS point is drawn from the exceptional set
+    (the nonzero classes of F_4 = GR(2^8,2) mod 2, replicated in pure
+    Python so this runs without Sage) and is never a gate point, so
+    T(s) = s(s-1-t) is never a zero divisor by construction.  The set
+    has only 2 effective members -- the documented >= 2/3 soundness
+    limitation of this toy."""
+    # pure-Python GR(2^8,2): pairs (c0, c1) with t^2 = -1 - t
+    def mul(x, y):
+        return ((x[0] * y[0] - x[1] * y[1]) % 256,
+                (x[0] * y[1] + x[1] * y[0] - x[1] * y[1]) % 256)
+
+    def sub(x, y):
+        return ((x[0] - y[0]) % 256, (x[1] - y[1]) % 256)
+
+    def is_unit(x):
+        return (x[0] % 2 == 1) or (x[1] % 2 == 1)
+
+    exceptional = [(1, 0), (0, 1), (1, 1)]     # nonzero classes of F_4
+    gates = [(0, 0), (1, 1)]                   # {0, 1+t}
+    one_plus_t = (1, 1)
+    effective = [s for s in exceptional if s != one_plus_t]
+    # only 1+t of the gate points is a nonzero class: 2 effective members
+    assert len(effective) == 2
+
+    def sample(rng):
+        while True:
+            s = exceptional[rng.randrange(len(exceptional))]
+            if not any(s == g for g in gates):
+                return s
+
+    for seed in range(30):
+        s = sample(random.Random(1000 + seed))
+        assert is_unit(s)
+        assert all(s != g for g in gates)
+        # T(s) = s(s - (1+t)) must be a unit: never a zero divisor
+        assert is_unit(mul(s, sub(s, one_plus_t)))
+
+
+def test_verifier_rejects_out_of_range_noise():
+    """Item 4: the verifier rejects a proof slot whose centered inner
+    value has left the honest noise window (|c1 - <a,s>| >= Q/2): such
+    a ciphertext cannot be produced by the scheme's noise budget, even
+    though its mod-q decode can look like a valid plaintext.  Honest
+    proofs must still pass (regression on the same statement)."""
+    ring, params, rng = _context()
+    setup = stage_a_setup(ring, params, rng)
+    pk, vk = setup.public_key(), setup.verification_key()
+    left = ((1, 2, 0, 3), (0, 1, 4, 2))
+    right = ((4, 0, 2, 1), (6, 3, 5, 0))
+    triple = BGVEncryption.tensor_product(left, right, ring.n, ring.q)
+    statement = stage_a_wires(ring, left, right, triple)
+    witness = {8: ring.mul(left[0], right[1])}
+    proof = NineWireProver(pk).build_proof(statement, witness)
+    verifier = vk.open(statement)
+    assert verifier.verify(proof) is True
+
+    q, Q = ring.q, params.Q
+    lim = Q // (2 * q)          # the verifier's centered-window bound
+    name, c = "A", 1
+    a, c1 = proof[name][c]
+    s = vk.enc.sk if vk.enc.p.lwe_dim == vk.enc.p.n else vk.enc.sk[c]
+    m = vk.enc.decode(proof[name][c], slot=c)
+    inner = (c1 - sum(ai * si for ai, si in zip(a, s))) % Q
+    if inner >= (Q + 1) // 2:
+        inner -= Q
+    # push the inner value OUT of the window while keeping the same
+    # mod-q decode: shift by an exact multiple of q that crosses Q/2
+    steps = (Q // 2) // q + 2
+    bump = steps * q
+    assert (inner + bump) >= lim or (inner - bump) <= -lim
+    new_c1 = (c1 + bump) % Q
+    bad_inner = (new_c1 - sum(ai * si for ai, si in zip(a, s))) % Q
+    if bad_inner >= (Q + 1) // 2:
+        bad_inner -= Q
+    assert abs(bad_inner) >= lim                 # out of the window
+    assert bad_inner % q == m                    # same plaintext mod q
+
+    bad = dict(proof)
+    bad[name] = list(proof[name])
+    bad[name][c] = (a, new_c1)
+    assert vk.open(statement).verify(bad) is False
+    # and the un-tampered proof on a FRESH session still verifies
+    assert vk.open(statement).verify(proof) is True
+
+
 def test_enc_sk_serialization_across_the_boundary_q():
-    """Verification format v3: enc_sk entries are sampled in [0, Q) and
+    """Verification format v5: enc_sk entries are sampled in [0, Q) and
     the parser accepts exactly that range (ring elements stay in
     [0, q)).  A secret coordinate ABOVE q must survive the
-    serialize/parse round trip, and a v2-era package (enc_sk entries all
-    below q, or a v2 version stamp) must be refused, not silently
-    accepted."""
+    serialize/parse round trip, and an older-format package (a v2
+    version stamp) must be refused, not silently accepted."""
     ring, params, rng = _context()
     setup = stage_a_setup(ring, params, rng)
     vk = setup.verification_key()
@@ -214,10 +299,10 @@ def test_enc_sk_serialization_across_the_boundary_q():
     vk.enc.sk = [params.q + 7] + [params.Q - 1] * (ring.n - 1)
     args = (ring.q, ring.n, params.Q)
     text = serialize_verification_key(vk)
-    assert json.loads(text)["version"] == 3
+    assert json.loads(text)["version"] == 5
     parsed = parse_verification_key(text, *args)
     assert parsed.enc.sk == vk.enc.sk
-    # a hand-built v2-era package is refused (exact version match)
+    # a hand-built old-format package is refused (exact version match)
     d = json.loads(text)
     d["version"] = 2
     d["enc_sk"] = [x % ring.q for x in vk.enc.sk]

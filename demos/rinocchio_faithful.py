@@ -6,12 +6,13 @@ the SNARK encoding layer (Regev-style, encoding_regev.py) are SEPARATE
 schemes with separate keys; the ring match Sec. 7.3 asks for ("pick R_q
 to match the ciphertext space of the Ring-LWE scheme") is realized by
 making the encoding's plaintext ring EQUAL the BGV ciphertext ring
-(both Z_{2^32} in the VC demo), so an input word is a valid element of
+(both over the split prime q = 72057594037928897 in the VC demo), so an
+input word is a valid element of
 the ring the encoding encodes over.  The standalone 7-wire demo uses the
 GR(2^8,2) packaging of rinocchio.py as its plain circuit ring (encoding
 plaintexts are the Z_256 coefficients) with the default Regev parameters
 (q = 256, Q = 2^61 - 1, n = 64); the VC demo runs the two-layer pipeline
-over Z_{2^32} words with Q = 2^127 - 1.  The cardiac-output demo (Stage
+over the split-prime ring with Q = 2^190 + 51.  The cardiac-output demo (Stage
 A) adds the multiplication layer: encoding_ring_mult.py runs the QRP
 over the BGV ciphertext-component ring R_q with a 57-bit q slightly
 above 2^56 and Q ~ 2^190.  NO zero-knowledge randomization (honest-prover scheme only),
@@ -35,6 +36,18 @@ KEY SEPARATION (the point of the exercise)
     the CRS point s here is secret to the verifier and the mid columns are
     blinded, so the witness mid values are hidden from anyone without sk.
 
+SOUNDNESS LIMITATION OF THIS TOY (review item 7, stated honestly):
+  GR(2^8,2) has residue field F_4, so an exceptional set for the secret
+  point s can hold at most 4 elements.  verifier_setup samples s from the
+  nonzero reductions of F_4[t]/(t^2+t+1) mod 2 (a 3-element set) and
+  rejects s equal to a gate point -- but a set of size <= 3 gives only
+  soundness error ~ deg/|A*| >= 2/3 for this degree-2 circuit.  The
+  paper's Sec. 6.3 amplification (or GR(2^8, d) with large d, as in the
+  full Rinocchio instantiation) is REQUIRED for a real soundness bound;
+  none of that is implemented here.  The "0/200 forgeries" printout of
+  the forging demo is EVIDENCE about the two attack strategies tried on
+  one fixed seed, NOT a soundness measurement.
+
 Which of the three encoding-scheme functions (Def. 6) is used where:
   1. l-linear homomorphism (Eval, _eval_linear below):
        - PROVER: builds all nine proof elements from CRS columns only.
@@ -49,7 +62,8 @@ Which of the three encoding-scheme functions (Def. 6) is used where:
 
 DEVIATIONS from the paper (honesty notes, with reasons):
   * Ring match, Sec. 7.3: the VC demo sets the encoding plaintext ring
-    q_enc = 2^32 EQUAL to the BGV ciphertext ring q_bgv = 2^32, so the
+    EQUAL to the BGV ciphertext ring (both the split prime
+    q = 72057594037928897), so the
     encoding's plaintexts are exactly the ring the BGV ciphertexts live
     over (word-level match; the polynomial-ring extension R_q = Z_q[Y]/
     (f(Y)) is not needed for a linear circuit).  Word-level circuits
@@ -113,10 +127,14 @@ blinded columns):
        verifier's LINEAR equations in the plaintext world given guessed
        blinded-column plaintexts, then feeds coefficient-1 combinations
        through Eval hoping the guess hits).
-Expected acceptance 0/N: the plaintexts an Eval-only adversary can reach
-on the mid columns are unknown secret-unit multiples of L5(s), 0 and O5(s)
-(secret s, random unit blinding), and the verification equations admit
-only the tiny honest witness image there.
+The 0/N acceptance seen on the fixed seed is EVIDENCE about these two
+attack strategies only -- NOT a soundness measurement.  The plaintexts an
+Eval-only adversary can reach on the mid columns are unknown secret-unit
+multiples of L5(s), 0 and O5(s) (secret s, random unit blinding), and the
+verification equations admit only the tiny honest witness image there;
+but the toy's exceptional set has just 2 effective members (see the
+SOUNDNESS LIMITATION note above), so no meaningful soundness bound is
+claimed from this demo.
 """
 
 import os
@@ -343,6 +361,30 @@ if SAGE_AVAILABLE:
         pass
 
 
+    # Exceptional-set candidates for the secret CRS point (review item 7).
+    # GR(2^8,2) reduces mod 2 to F_4 = F_2[t]/(t^2+t+1), whose nonzero
+    # classes are exactly {1, t, 1+t} -- so ANY exceptional set in this
+    # ring has at most 3 elements and the paper's deg/|A*| error is at
+    # least 2/3 for this degree-2 circuit.  Sampling s from the nonzero
+    # mod-2 classes (and rejecting a gate point) is the best this toy
+    # can do; a real instantiation needs GR(2^8, d) with large d or the
+    # paper's Sec. 6.3 amplification (NOT implemented here).
+    EXCEPTIONAL_S = [_GR(c) for c in (1, _tbar, 1 + _tbar)]
+
+    def _sample_s(rng):
+        """Secret CRS point: drawn from the exceptional set, rejected if
+        it equals a gate point (s must not be a root of V(X) =
+        X^2 - (1+t)X, or T(s) = s(s-1-t) vanishes and the core identity
+        degenerates).  The set is the nonzero classes of F_4 =
+        GR(2^8,2) mod 2; the gate points are {0, 1+t} and only 1+t is a
+        nonzero class, so the effective set is {1, t} -- 2 members,
+        hence the >= 2/3 soundness error in the module docstring.
+        (Pure-Python, so the unit property can be tested without Sage.)"""
+        while True:
+            s = EXCEPTIONAL_S[rng.randrange(len(EXCEPTIONAL_S))]
+            if not any(s == g for g in GATE_POINTS):
+                return s
+
     def verifier_setup(rng, params):
         # the SAME rng drives sk, the setup units and every Esk, so an entire
         # demo run (setup, honest proof, all forgery attempts) is reproducible
@@ -350,7 +392,7 @@ if SAGE_AVAILABLE:
         enc = RegevEncoding(params, rng=rng)
         enc.gen()                                    # sk <- Z_Q^n (verifier only)
 
-        s = _random_unit(rng)                        # fresh SECRET CRS point
+        s = _sample_s(rng)                           # fresh SECRET CRS point
         vs = VerifierSecret()
         vs.enc = enc
         vs.s = s
@@ -625,7 +667,7 @@ def demo_bgv_inputs(u):
     The BGV scheme is asymmetric: encryption uses ONLY the public key
     (pk0, pk1), so a SNARK prover holding ciphertexts + pk learns nothing
     about the plaintexts (semantic security under LWE/RLWE).  Decryption
-    requires the secret key sk (a binary vector).
+    requires the secret key sk (a ternary vector over {-1, 0, 1}).
 
     This demo is separate from the VC protocol (demo_vc_protocol): here
     we exercise the BGV primitives directly, without the SNARK layer.
@@ -637,7 +679,8 @@ def demo_bgv_inputs(u):
     keys = bgv.keygen()
     sk, pk = keys["sk"], keys["pk"]
     print(f"BGV keygen: t={bgv_p.t}, q={bgv_p.q}, n={bgv_p.n}")
-    print(f"  sk is binary: {all(b in (0, 1) for b in sk)}")
+    print(f"  sk is ternary ({{-1, 0, 1}}): "
+          f"{all(b in (-1, 0, 1) for b in sk)}")
     print(f"  pk = (pk0, pk1), each a {bgv_p.n}-vector over Z_{bgv_p.q}")
 
     # --- Encrypt the public input words ----------------------------------
@@ -730,12 +773,20 @@ def demo_cardiac_output(sv=70, hr=72):
         doubles as the QRP ring modulus.  Its size comes from the raw
         tensor decryption identity: the true centered value of
         d0 + d1*s + d2*s^2 is (m + t*e0 + t*e1)*(m' + t*e0' + t*e1')
-        plus the cross terms, i.e. the message m*m' PLUS the summed
-        input noise terms (magnitude ~t^2 * 2^20 < 2^47 worst case)
-        before reduction mod t; the centered result must stay inside
-        the q/2 window, so q needs a wide margin above the noise bound
-        (a 28-bit QB makes the BGV layer inexact even though the SNARK
-        layer alone would only need an exceptional set).
+        plus the cross terms -- the message m*m' PLUS the summed input
+        noise terms.  With |e| <= 64 and a binary secret, the WORST
+        case per coefficient is about n*(t*4160)^2 ~ 2^61, which
+        EXCEEDS q/2 ~ 2^56: correctness of the raw tensor decryption
+        is therefore PROBABILISTIC, not worst-case guaranteed (the
+        observed maximum in the tests is ~2^45; an earlier revision of
+        this docstring claimed a "~t^2 * 2^20 < 2^47 worst case"
+        bound, which was wrong -- it under-counted the n-fold
+        coefficient sum and the full 64*65*... noise products).  The
+        centered result must stay inside the q/2 window with high
+        probability, which is why q ~ 2^56 works even though a strict
+        worst-case bound would need more (a 28-bit QB makes the BGV
+        layer inexact even though the SNARK layer alone would only
+        need an exceptional set).
       Regev encoding: Q = 2^190 + 51.  The setup draws the blinding
         factors alpha_* , beta < Q / (2 * K * q^2 * (q*E + q)) with K
         covering the prover's deepest blinded combination (the
@@ -1039,31 +1090,34 @@ def demo_parallel_consistency(sys_val=120, dia_val=90):
     end-to-end verification -- see `demo_vc_protocol` for that.
 
     End-to-end Section 7 flow for MAP = (Sys + 2*Dia) / 3 with the
-    two-layer BGV + Regev architecture (Option B: q_enc = q_bgv = 2^32).
+    two-layer BGV + Regev architecture (q_enc = q_bgv, the split prime
+    q = 72057594037928897).
 
     Parameters:
-      BGV layer:     t = 256 (plaintext), q_bgv = 2^32 (ciphertext),
+      BGV layer:     t = 256 (plaintext), q_bgv = 72057594037928897
+                     (split prime, q = 1 mod 64),
                      n = 32.  Plaintexts are Z_256 words; ciphertexts are
-                     two-component vectors over Z_{2^32}.
-      Encoding layer: q_enc = 2^32, Q = 2^127 - 1 (Mersenne prime,
-                     gcd(q_enc, Q) = 1), n = 32, depth = 1, sigma auto
-                     (RegevParams asserts sigma*(q-1)^depth*n < Q/4).
-                     The encoding plaintext ring Z_{2^32} = the BGV
+                     two-component vectors over Z_q.
+      Encoding layer: q_enc = q_bgv, Q = 2^190 + 51,
+                     n = 32, depth = 1, sigma = 1
+                     (RegevParams asserts the support-based window
+                     16*sigma*bound*q < Q/4).
+                     The encoding plaintext ring Z_q = the BGV
                      ciphertext ring (Sec. 7.3's ring match).
 
-    Circuit: the linear identity 3*o = Sys + 2*Dia over Z_{2^32}.  With
+    Circuit: the linear identity 3*o = Sys + 2*Dia over Z_q.  With
     the toy defaults Sys = 120, Dia = 90 the exact sum is 300 (no wrap
-    at the encoding layer, 300 << 2^32); at the BGV plaintext layer
+    at the encoding layer, 300 << q); at the BGV plaintext layer
     t = 256 it wraps to 44 (300 mod 256), which is the documented
     plaintext-window semantics, not a protocol error.
 
     DIVISION BY 3: 3 is a unit mod 256 (3*171 = 513 = 1 mod 256) and mod
-    2^32 (3^-1 = 2863311531), so "dividing by 3" is multiplication by
+    q as well, so "dividing by 3" is multiplication by
     3^-1 -- one more Eval coefficient, still linear-only.  The client
     decrypts the BGV result (44 = 300 mod 256) and multiplies by 171 to
     get MAP = 100, the EXACT integer quotient (300 is divisible by 3 and
     3*100 = 300 = 44 mod 256, so the congruence solution and the integer
-    quotient agree).  The Z_{2^32} encoding layer verifies the sum 300
+    quotient agree).  The Z_q encoding layer verifies the sum 300
     exactly, and the mod-256 quotient is a BGV-plaintext-space artifact.
 
     Had the sum not been divisible by 3 (e.g. Sys = 120, Dia = 80: sum =
@@ -1257,13 +1311,16 @@ def run_demo(skip_fig2=False):
         for _ in range(N):
             if dsk_quadratic_root_detection(vs, u, adv.random_attempt()):
                 acc_i += 1
-        print(f"random-combination forgeries accepted: {acc_i}/{N}")
+        print(f"random-combination forgeries accepted: {acc_i}/{N} "
+              "(evidence about this attack only, not a soundness bound "
+              "-- the toy exceptional set has 2 effective members)")
 
         acc_ii = 0
         for _ in range(N):
             if dsk_quadratic_root_detection(vs, u, adv.structured_attempt()):
                 acc_ii += 1
-        print(f"structured linear-only forgeries accepted: {acc_ii}/{N}")
+        print(f"structured linear-only forgeries accepted: {acc_ii}/{N} "
+              "(evidence about this attack only, not a soundness bound)")
     else:
         u = {0: (1, 0), 1: (90, 0), 2: (60, 0), 6: (210, 0)}
         honest_ok = None            # Demo 1 not executed: not a failure

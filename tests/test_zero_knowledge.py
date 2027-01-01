@@ -285,11 +285,11 @@ def test_zk_hats_and_span(three):
            for name in ("A", "A_hat", "B", "B_hat", "C", "C_hat",
                         "D", "D_hat", "F")}
     for c in range(N):
-        for name, alpha in (("A", vk.alpha_v), ("B", vk.alpha_w),
-                            ("C", vk.alpha_y), ("D", vk.alpha_h)):
-            assert dec[name + "_hat"][c] == alpha * dec[name][c] % Q4
+        for name, alpha in (("A", vk.alpha_v_coords), ("B", vk.alpha_w_coords),
+                            ("C", vk.alpha_y_coords), ("D", vk.alpha_h_coords)):
+            assert dec[name + "_hat"][c] == alpha[c] * dec[name][c] % Q4
         span = (dec["A"][c] + dec["B"][c] + dec["C"][c]) % Q4
-        assert dec["F"][c] == vk.beta * span % Q4
+        assert dec["F"][c] == vk.beta_coords[c] * span % Q4
 
 
 # --- 5. Zero deltas reproduce the honest proof -----------------------

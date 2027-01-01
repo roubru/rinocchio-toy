@@ -22,13 +22,30 @@ establish simulation of the complete encoded transcript, and
 designated verification alone does not determine the type of zero
 knowledge. The revised paper's Theorem 4 gives a statistical
 simulation argument under its construction, which is not reproduced or
-verified here. Not enabled in the demos by default
+verified here. The blinding mode IS enabled in Demo 4
+(`demos/rinocchio_faithful.py`) and in `demos/smoke_nine_wire.py` — the
+mode is exercised, but it hides nothing from anyone who sees the proof
+and the public CRS (the a-part solve in
+[tests/test_malicious_prover.py](tests/test_malicious_prover.py)::
+test_zk_a_part_solve_expected_to_succeed documents this)
 ([docs/zero_knowledge.md](docs/zero_knowledge.md)).
 
-**Scope limits, stated up front.** Honest-prover only: no
-malicious-prover soundness analysis. Designated-verifier: verification
-needs the verifier's secret keys. **Toy parameters**: small
-dimensions and toy noise distributions — this demonstrates protocol
+**Scope limits, stated up front.** Designated-verifier: verification
+needs the verifier's secret keys. The encoding's linear-only property
+is NOT cryptographically secure at these parameters: at the default toy
+parameters the encoding secret is recoverable from the public encoding
+with an LLL lattice attack in seconds (demonstrated by
+`test_lwe_secret_recovery_expected_to_succeed` in
+[tests/test_malicious_prover.py](tests/test_malicious_prover.py),
+marked expected-to-succeed because it documents an inherent limitation
+rather than a bug). Prover-side attack tests live in the same file and
+assert the verifier REJECTS the attacks it can check. **Toy parameters**:
+the LWE secret dimension is a separate knob (`lwe_dim` in
+`RegevParams` / `NineWirePublicKey`, split from the ring degree `slots`
+— paper Sec. 7.2's "combining N copies" leaves it free; the demos run
+it at small "toy" dimensions), but no `lwe_dim` value here was chosen
+as a security estimate (no lattice-estimator run was done). This
+demonstrates protocol
 data flow, not production security or performance. Stage B's
 relinearization circuit is a local design choice, not a paper
 construction ([docs/paper-mapping.md](docs/paper-mapping.md)).

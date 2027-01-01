@@ -6,22 +6,22 @@ allowlist, shapes, integer types and coefficient ranges before building
 any object.  No pickle, no arbitrary object deserialization.  The
 checks live here, locally: nothing is imported from ring_mult_keys.
 
-Public proving format (version 1), one JSON object with EXACTLY these
-keys:
-  magic, version, q, n, Q, roots, gate_points, circuit, selectors, cols
+Public proving format, one JSON object with EXACTLY these keys:
+  magic, version, q, n, lwe_dim, Q, roots, gate_points, circuit,
+  selectors, cols
   roots: n ints in [0, q)                       (public CRT ordering)
   gate_points: g rows of n ints in [0, q)       (coefficient rows)
   circuit: {name, wire_names, public_inputs, public_outputs, gates}
            gates: per gate, per side, a [[wire, coeff], ...] list
   selectors: {L,R,O} x wire -> g gate values (ints mod q)
-  cols: name -> n slots of [a, c1] with a an n-vector and c1 ints
-        in [0, Q)
+  cols: name -> n slots of [a, c1] with a an lwe_dim-vector and c1
+        ints in [0, Q)
 
-Private verification format (version 1): magic, version, q, n, Q,
+Private verification format: magic, version, q, n, lwe_dim, Q,
 enc_sk, tau, r_v, r_w, r_y (coefficient rows), alpha_v, alpha_w,
-alpha_y, alpha_h, beta (ints), the same circuit dict and gate_points.
-Decoded only by the verifier; the Regev decoding key is packaged here
-and never part of the public package.
+alpha_y, alpha_h, beta (per-CRT-coordinate rows), the same circuit dict
+and gate_points.  Decoded only by the verifier; the Regev decoding key
+is packaged here and never part of the public package.
 
 The proof itself travels as {name: [[a, c1], ...]} per element and is
 validated against exactly the nine PROOF_FIELDS.
@@ -29,7 +29,7 @@ validated against exactly the nine PROOF_FIELDS.
 
 import json
 
-from rinocchio.encoding_regev import RegevEncoding, RegevParams
+from rinocchio.encoding_regev import RegevEncoding, RegevParams, noise_support
 from rinocchio.encoding_ring_mult import CiphertextRing
 from rinocchio.nine_wire_circuit import Circuit, LinearForm
 from rinocchio.nine_wire_proof import (PROOF_FIELDS, SIDES, Interp, NineWireProver,
@@ -41,11 +41,32 @@ from rinocchio.nine_wire_proof import (PROOF_FIELDS, SIDES, Interp, NineWireProv
 # VERSION 3 (verification package): `enc_sk` entries are aligned with
 # BOTH paper editions' Sec. 7.2 key generator and sampled in [0, Q)
 # (RegevEncoding.gen) instead of [0, q); ring elements stay in [0, q).
-# VERSION 2 PACKAGES ARE *NOT* PARSEABLE: both parsers require an exact
-# version match and an exact key allowlist, so a v2 (or v1) package is
-# refused with "unsupported version" -- regenerate keys instead.
-NINE_WIRE_PROVING_FORMAT_VERSION = 2
-NINE_WIRE_VERIFICATION_FORMAT_VERSION = 3
+# VERSION 3 (proving package): the public `beta` field is REMOVED --
+# beta is a secret uniform unit (paper Thm. 6), the Span columns are
+# fresh encodings of the beta-scaled span plaintext, and the new ZK
+# blinding columns TblindSpan[side] = E(r_side * beta * T(tau)) carry
+# the F blinding.  A v2 proving package (which publishes beta and has
+# scaled-copy hat/span columns) is NOT parseable.
+# VERSION 4 (BOTH packages): adds `lwe_dim` -- the LWE secret
+# dimension per copy, split from the ring degree (paper Sec. 7.2
+# "combining N copies" leaves the secret dimension free).  With
+# lwe_dim == n the layout is the historical ONE SHARED secret (flat
+# `enc_sk` list); lwe_dim < n packs a per-slot secret (list of n rows
+# of lwe_dim entries).  The verification package also repacks the
+# secret factors alpha_*/beta as per-CRT-coordinate rows (v3 packed a
+# single lifted integer each).  A v3 package does not declare the
+# layout, so it is NOT parseable -- regenerate keys.
+# VERSION 5 (BOTH packages): adds `noise_bound` -- the honest per-slot
+# Regev noise hard support (encoding_regev.noise_support, 16*sigma)
+# that the verifier's centered-noise check (item 4) validates each
+# decoded slot against.  It is a declared protocol parameter (a public
+# bound the verifier refuses to work without), not a secret.  A v4
+# package does not carry it, so it is NOT parseable -- regenerate keys.
+# ALL OLD VERSIONS ARE *NOT* PARSEABLE: both parsers require an exact
+# version match and an exact key allowlist, so a package of any other
+# version is refused with "unsupported version" -- regenerate keys.
+NINE_WIRE_PROVING_FORMAT_VERSION = 5
+NINE_WIRE_VERIFICATION_FORMAT_VERSION = 5
 _PROVING_MAGIC = "rinocchio-nine-wire-proving"
 _VERIFICATION_MAGIC = "rinocchio-nine-wire-verification"
 
@@ -104,7 +125,9 @@ def _check_params(d, magic, version, q, n, Q):
         raise ValueError(f"unsupported version {d.get('version')!r}")
     _check_int(d.get("q"), 1, q, f"{magic}.q")
     _check_int(d.get("n"), 1, n, f"{magic}.n")
+    _check_int(d.get("lwe_dim"), 1, n, f"{magic}.lwe_dim")
     _check_int(d.get("Q"), 1, Q, f"{magic}.Q")
+    _check_int(d.get("noise_bound"), 1, Q, f"{magic}.noise_bound")
     if d["q"] != q or d["n"] != n or d["Q"] != Q:
         raise ValueError("package parameters do not match the expected "
                          "ring/encoding parameters")
@@ -325,7 +348,12 @@ def serialize_proving_key(pk) -> str:
         "version": NINE_WIRE_PROVING_FORMAT_VERSION,
         "q": pk.ring_q,
         "n": pk.ring_n,
+        "lwe_dim": pk.enc_lwe_dim,
         "Q": pk.Q,
+        "noise_bound": noise_support(
+            RegevParams(q=pk.ring_q, Q=pk.Q, n=pk.ring_n,
+                        lwe_dim=pk.enc_lwe_dim).sigma),
+        "K_bound": pk.K_bound,
         "roots": list(pk.roots),
         "gate_points": [list(row) for row in pk.gate_points],
         "circuit": _serialize_circuit(pk.circuit),
@@ -336,10 +364,6 @@ def serialize_proving_key(pk) -> str:
             for side in SIDES},
         "cols": {name: _serialize_slots(pair[0])
                  for name, pair in pk.cols.items()},
-        # plaintext application-layer scalar for the F combination
-        # (public data; the secret material stays in the verification
-        # package)
-        "beta": pk.beta,
     }
     return json.dumps(d, sort_keys=True)
 
@@ -353,8 +377,9 @@ def parse_proving_key(text, q, n, Q, expected_id=None):
     mismatch is refused before any proof work)."""
     d = json.loads(text)
     _check_exact_keys(
-        d, {"magic", "version", "q", "n", "Q", "roots", "gate_points",
-            "circuit", "circuit_id", "selectors", "cols", "beta"},
+        d, {"magic", "version", "q", "n", "lwe_dim", "Q", "noise_bound",
+            "K_bound", "roots", "gate_points", "circuit", "circuit_id",
+            "selectors", "cols"},
         "proving package", require_all=True)
     _check_params(d, _PROVING_MAGIC, NINE_WIRE_PROVING_FORMAT_VERSION,
                   q, n, Q)
@@ -367,10 +392,6 @@ def parse_proving_key(text, q, n, Q, expected_id=None):
     _check_int_list(d["roots"], n, 0, q - 1, "roots")
     if len(set(d["roots"])) != n:
         raise ValueError("roots: not distinct")
-    beta = d["beta"]
-    if isinstance(beta, bool) or not isinstance(beta, int) \
-            or not (0 <= beta < Q):
-        raise ValueError("beta: expected an integer in [0, Q)")
     circuit, gp = _rebuild_circuit_package(d, q, n, True)
     cols = d["cols"]
     if not isinstance(cols, dict) or not cols:
@@ -386,8 +407,14 @@ def parse_proving_key(text, q, n, Q, expected_id=None):
     # no rng is packaged: a parsed public key draws its ZK deltas from
     # the system randomness source (freshness must not depend on any
     # packaged state)
-    return NineWirePublicKey(q, n, d["roots"], circuit, gp, cols_out, Q,
-                             beta=beta)
+    pk = NineWirePublicKey(q, n, d["roots"], circuit, gp, cols_out, Q,
+                           lwe_dim=d["lwe_dim"],
+                           noise_bound=d["noise_bound"])
+    _check_int(d.get("K_bound"), 1, Q, "proving package.K_bound")
+    if d["K_bound"] != pk.K_bound:
+        raise ValueError("K_bound does not match the circuit's "
+                         "linear-depth formula")
+    return pk
 
 
 # ---------------------------------------------------------------------------
@@ -403,17 +430,24 @@ def serialize_verification_key(vk) -> str:
         "version": NINE_WIRE_VERIFICATION_FORMAT_VERSION,
         "q": vk.ring.q,
         "n": vk.ring.n,
+        "lwe_dim": vk.enc.p.lwe_dim,
         "Q": vk.enc.p.Q,
-        "enc_sk": list(vk.enc.sk),
+        "noise_bound": noise_support(vk.enc.p.sigma),
+        "K_bound": vk.K_bound,
+        "enc_sk": (list(vk.enc.sk) if isinstance(vk.enc.sk[0], int)
+                   else [list(row) for row in vk.enc.sk]),
         "tau": list(vk.tau),
         "r_v": list(vk.r_v),
         "r_w": list(vk.r_w),
         "r_y": list(vk.r_y),
-        "alpha_v": vk.alpha_v,
-        "alpha_w": vk.alpha_w,
-        "alpha_y": vk.alpha_y,
-        "alpha_h": vk.alpha_h,
-        "beta": vk.beta,
+        # the secret factors are uniform ring units: packaged as their
+        # per-CRT-coordinate rows (v3 packed a single lifted int, which
+        # the coordinate-wise alpha/span checks no longer need)
+        "alpha_v": list(vk.alpha_v_coords),
+        "alpha_w": list(vk.alpha_w_coords),
+        "alpha_y": list(vk.alpha_y_coords),
+        "alpha_h": list(vk.alpha_h_coords),
+        "beta": list(vk.beta_coords),
         "circuit": _serialize_circuit(vk.circuit),
         "circuit_id": circuit_identity(vk.circuit),
         "gate_points": [list(row) for row in vk.circuit.gate_points],
@@ -427,30 +461,47 @@ def parse_verification_key(text, q, n, Q):
     ints).  Returns the key; call .verifier() to obtain the verifier."""
     d = json.loads(text)
     _check_exact_keys(
-        d, {"magic", "version", "q", "n", "Q", "enc_sk", "tau", "r_v",
-            "r_w", "r_y", "alpha_v", "alpha_w", "alpha_y", "alpha_h",
-            "beta", "circuit", "circuit_id", "gate_points"},
+        d, {"magic", "version", "q", "n", "lwe_dim", "Q", "noise_bound",
+            "K_bound", "enc_sk", "tau", "r_v", "r_w", "r_y", "alpha_v",
+            "alpha_w", "alpha_y", "alpha_h", "beta", "circuit",
+            "circuit_id", "gate_points"},
         "verification package", require_all=True)
     _check_params(d, _VERIFICATION_MAGIC,
                   NINE_WIRE_VERIFICATION_FORMAT_VERSION, q, n, Q)
     # enc_sk lives in [0, Q): the Regev secret is sampled over Z_Q (both
     # paper editions' Sec. 7.2; aligned in verification format v3).  Ring
-    # elements (tau, r_v, r_w, r_y) stay in [0, q).
-    _check_int_list(d["enc_sk"], n, 0, Q - 1, "enc_sk")
+    # elements (tau, r_v, r_w, r_y) stay in [0, q).  Layout (format v4):
+    # lwe_dim == n -> ONE shared secret, flat list of n ints;
+    # lwe_dim < n  -> per-slot secrets, n rows of lwe_dim ints.
+    lwe_dim = d["lwe_dim"]
+    if lwe_dim == n:
+        _check_int_list(d["enc_sk"], n, 0, Q - 1, "enc_sk")
+    else:
+        if (not isinstance(d["enc_sk"], list)
+                or len(d["enc_sk"]) != n):
+            raise ValueError(f"enc_sk: expected {n} per-slot secrets")
+        for row in d["enc_sk"]:
+            _check_int_list(row, lwe_dim, 0, Q - 1, "enc_sk")
     for name in ("tau", "r_v", "r_w", "r_y"):
         _check_int_list(d[name], n, 0, q - 1, name)
     for name in ("alpha_v", "alpha_w", "alpha_y", "alpha_h", "beta"):
-        _check_int(d[name], 0, q - 1, name)
+        _check_int_list(d[name], n, 0, q - 1, name)
     circuit, gp = _rebuild_circuit_package(d, q, n, False)
     ring = circuit._ring
-    params = RegevParams(q=q, Q=Q, n=n)
+    params = RegevParams(q=q, Q=Q, n=n, lwe_dim=lwe_dim)
     enc = RegevEncoding(params)
-    enc.sk = list(d["enc_sk"])
+    enc.sk = (list(d["enc_sk"]) if lwe_dim == n
+              else [list(row) for row in d["enc_sk"]])
     interp = Interp(circuit)
+    # the parsed factors are ALREADY per-CRT-coordinate rows (v4
+    # packaging): pass coords=True so the constructor does not re-
+    # evaluate them as coefficient vectors
     return NineWireVerificationKey(
         enc, ring, circuit, interp, tuple(d["tau"]), tuple(d["r_v"]),
-        tuple(d["r_w"]), tuple(d["r_y"]), d["alpha_v"], d["alpha_w"],
-        d["alpha_y"], d["alpha_h"], d["beta"])
+        tuple(d["r_w"]), tuple(d["r_y"]), tuple(d["alpha_v"]),
+        tuple(d["alpha_w"]), tuple(d["alpha_y"]), tuple(d["alpha_h"]),
+        tuple(d["beta"]), coords=True, noise_bound=d["noise_bound"],
+        K_bound=d["K_bound"])
 
 
 # ---------------------------------------------------------------------------

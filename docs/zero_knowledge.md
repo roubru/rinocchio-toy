@@ -74,7 +74,7 @@ Notes on the algebra:
 | `Â,B̂,Ĉ` | `α_side · (A,B,C)` | scaled by `δ_side` | CRS column `TblindHat[side]` |
 | `D` | `H(tau)` | `H'(tau)` (plaintext) | `Power[i]` columns |
 | `D̂` | `α_h · H(tau)` | `α_h · H'(tau)` | `PowerHat[i]` columns |
-| `F` | `β·(A+B+C)` | `+ β·Σ_side δ_side·r_side·T(tau)` | `Tblind[side]`, coeff `β·δ_side` |
+| `F` | `β·(A+B+C)` | `+ β·Σ_side δ_side·r_side·T(tau)` | `TblindSpan[side]`, coeff `δ_side` |
 
 CRS extension (setup,
 `NineWireSetup._build_columns`): one column family per side,
@@ -82,27 +82,27 @@ CRS extension (setup,
 ```text
 Tblind[side]     = E(r_side · T(tau))
 TblindHat[side]  = E(alpha_side · r_side · T(tau))
+TblindSpan[side] = E(r_side · beta · T(tau))
 ```
 
-These are the paper's own `E(r_side·t(s))` and
-`E(alpha_side·r_side·t(s))` families. `T(tau)` and `r_side` are
-**never** seen by the prover in the clear; the prover only ever scales
-these encodings by its plaintext deltas through the linear evaluator.
+These are the paper's own `E(r_side·t(s))`,
+`E(alpha_side·r_side·t(s))` and `E(r_side·β·t(s))` families.
+`T(tau)`, `r_side` and `β` are **never** seen by the prover in the
+clear; the prover only ever scales these encodings by its plaintext
+deltas through the linear evaluator.  `β` is a secret uniform unit of
+`R` (paper Thm. 6) that never appears in the proving package
+(format version 3 of
+[../rinocchio/nine_wire_keys.py](../rinocchio/nine_wire_keys.py)
+dropped the old public `beta` field), so `F`'s blinding must ride in
+its own `TblindSpan[side]` family scaled by the SAME plaintext
+deltas as the side's own columns.
 
 The deltas themselves are drawn fresh and uniformly from the whole
 ring `R` per proof (`_draw_zk_deltas`), never reused.
 
 ## Documented deviations from the paper
 
-1. **The `β`-multiple CRS family is omitted.** The paper also lists
-   `E(r_side·β·t(s))`. In this repo `β` is a **public** scalar in the
-   proving key (format version 2 of
-   [../rinocchio/nine_wire_keys.py](../rinocchio/nine_wire_keys.py)
-   packages it), so `F`'s blinding reuses the same `Tblind[side]`
-   columns scaled by the plaintext coefficient `β·δ_side`. Under the
-   linear-only evaluator the second family is redundant.
-
-2. **`H''` is computed in plaintext, not via `Tblind` columns.** The
+1. **`H''` is computed in plaintext, not via `Tblind` columns.** The
    paper adds `δ_side·t(s)` "inside the encoding" of each side and
    lets the prover "compute the new values in π using the terms in the
    crs". Since the prover already knows every wire value and every
@@ -145,10 +145,42 @@ depth bound
 K = len(circuit.mid_wires) + 1 + circuit.power_degree() + 5
 ```
 
-The `+5` slack covers the three `Tblind[side]` blinder columns (one
-per side, coefficient `δ_side < q`) plus the previous `+2` headroom.
-The bound is enforced identically for both ZK and non-ZK modes — no
-parameter weakening when ZK is enabled.
+The `+5` slack covers the blinder columns (up to three per side:
+`Tblind`, `TblindHat` and `TblindSpan`, each with coefficient
+`δ_side < q`) plus the previous `+2` headroom.  The bound is enforced
+identically for both ZK and non-ZK modes — no parameter weakening when
+ZK is enabled.
+
+## Documented limitation: the a-part solve
+
+`Eval` is linear-only: a proof slot's `a`-part is the SAME linear
+combination of the CRS columns' `a`-vectors, with no fresh randomness.
+An observer holding only the public package and one proof can therefore
+solve a small linear system over the `a`-parts.  Whether the solve
+recovers anything depends on how many columns the element combines:
+
+* For the blinded side elements the system combines the side's wire
+  columns PLUS the blinder columns, so a 2-column solve (e.g.
+  `Lcol[k]` and `Tblind[L]`) is under-determined by the wire columns
+  alone -- but with the blinder column included it is exactly
+  determined, and the solve recovers the wire coefficient AND the
+  delta (this is `review_attacks/attack_zk_leak.py`, kept as
+  [../tests/test_malicious_prover.py](../tests/test_malicious_prover.py)::test_zk_a_part_solve_expected_to_succeed
+  with the attack's own parameters).  **The witness is NOT hidden from
+  an a-part solver on this construction.**  Fresh per-column encoding
+  randomness (the fix for the scaled-column bugs) does not help here:
+  the leak is in the LINEAR SPAN of the public a-vectors, not in
+  correlated randomness.
+* Closing this gap would require re-randomizing each proof slot with
+  fresh encoding noise (a keyless `Refresh`), which this linear-only
+  evaluator cannot do without the decoding key.  That is a real
+  deviation from the paper's security argument and is left
+  **unfixed and documented** rather than claimed.
+
+The blinding therefore randomizes the DECODED side values (uniform
+under uniform deltas), which is what the paper's divisibility argument
+uses; it does not hide the encoded transcript from a linear algebra
+attack on the public CRS.
 
 ## Tests
 

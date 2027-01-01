@@ -39,7 +39,8 @@ linear-only attacks (`q = 256`, `Q = 2⁶¹ − 1`, `n = 64`, `depth = 1`).
 
 `demo_bgv_inputs` exercises the HE layer alone (no SNARK): encrypt the
 words `u = {1, 90, 60, 210}` with `pk` only, decrypt, and evaluate
-homomorphically (`t = 256`, `q = 2³²`, `n = 32`).
+homomorphically (`t = 256`, `q = 2³²`, `n = 32`; `sk` is ternary over
+`{-1, 0, 1}`).
 
 Expected output (exact values, noise-dependent figures vary per run):
 
@@ -93,13 +94,16 @@ homomorphic eval **and** a nine-element SNARK proof via `Eval` only;
 the verifier runs the `D_sk` checks and unblinds the exact sum; the
 client decrypts and multiplies by `3⁻¹ mod 256`.
 
-Expected output: `image=True, root=True, span=True, alpha=True`
-(decoded `o = 300` exactly over `Z_{2³²}`), BGV plaintext `3*MAP = 44`
-(`= 300 mod 256`), and `MAP = 100` — the exact integer quotient since
-`300` is divisible by 3. Parameters: BGV `t = 256`, `q = 2³²`, `n =
-32`; encoding `q = 2³²`, `Q = 2¹²⁷ − 1`, `depth = 1`, `σ = auto`;
-toy CRS units `s=7`, `rv=13`, `rw=17`, `β=3`. This demo's circuit is
-linear (the root check exercises `D = Enc(0)`).
+Expected output: `3*MAP = 44` (`= 300 mod 256`) decrypted after the
+proof verifies, and `MAP = 100` — the exact integer quotient since
+`300` is divisible by 3. Parameters: BGV `t = 256`, `q =
+72057594037928897` (the split prime, `q = 1 mod 64`), `n = 32`;
+encoding `Q = 2¹⁹⁰ + 51`, `σ = 1`, `depth = 1`. The circuit has 2
+multiplication-shaped gates, all wires public and the witness empty;
+the CRS carries 17 blinded columns. The blinding factors are sampled
+fresh uniform units per setup (no fixed toy constants). Note this demo
+is NOT a succinctness demo: with every wire public, the verifier does
+more work than recomputing the statement (`c_sys + 2·c_dia`) directly.
 
 ## Step-by-step example
 
@@ -109,7 +113,7 @@ first read alongside the flow in
 
 ```text
 client keygen; SV = 70, HR = 72 (client-side values)
-CRS: 23 blinded columns over 4 gate points (public package ... bytes; secrets stay verifier-side)
+CRS: <n> blinded columns over 4 gate points (public package ... bytes; secrets stay verifier-side)
 server computes the raw tensor product (d0, d1, d2) and a 9-element Rinocchio proof (no secret key)
 client verifies the Rinocchio proof: OK
 client decrypts the VERIFIED product: CO = 70 * 72 = 5040

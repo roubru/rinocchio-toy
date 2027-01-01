@@ -12,9 +12,9 @@
 3. [paper-mapping.md](paper-mapping.md) — which paper section each
    module implements, project-specific choices, and unverified
    references.
-4. [zero_knowledge.md](zero_knowledge.md) — the Sec. 5.1 ZK mode: the
-   blinding algebra, CRS extension, deviations, and the computational
-   (not statistical) security level.
+4. [zero_knowledge.md](zero_knowledge.md) — the Sec. 5.1 blinding mode:
+   the blinding algebra, CRS extension, deviations, and the plain
+   statement that it hides nothing from an a-part solver.
 5. [../demos/README.md](../demos/README.md) — run the demos.
 6. [../tests/README.md](../tests/README.md) — run the test groups.
 7. [../benchmarks/README.md](../benchmarks/README.md) — measured costs

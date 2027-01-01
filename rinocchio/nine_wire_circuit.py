@@ -1,6 +1,6 @@
 """nine_wire_circuit.py -- generic QRP circuit representation (spec
-Sec. 5) and the nine-element Rinocchio proof flow of the revised paper's
-Sec. 5.1, Fig. 1 (spec Sec. 6).
+Sec. 5) and the nine-element Rinocchio proof flow of the paper's
+Sec. 5.1, Fig. 2 (the supplied 2021 PDF's edition; spec Sec. 6).
 
 Everything here is NEW and independent of the Session-2 code path in
 encoding_ring_mult.py, which keeps working unchanged until Session 4 can
@@ -204,9 +204,15 @@ class Circuit:
         return max(self.n_gates - 2, 0)
 
     def power_degree(self):
-        """Highest power of tau the CRS must carry: deg T + deg H + 1
-        slack as in Fig. 1, computed from the circuit, never hardcoded."""
-        return self.n_gates + self.max_quotient_degree() + 1
+        """Highest power of tau the CRS must carry.  An honest quotient
+        has degree <= max_quotient_degree() = g - 2.  In zero-knowledge
+        mode the blinding adds H'' = dv*W + dw*V + dv*dw*T - dy; with
+        deg W, deg V <= g - 1 and deg T = g (monic), deg H'' reaches
+        2g - 1, so the table must cover i <= 2g - 1 = deg T + deg V.
+        The formula g + (g-2) + 1 evaluates to the same 2g - 1; this
+        version states the actual reach instead of relying on the
+        arithmetic coincidence."""
+        return max(self.max_quotient_degree(), 2 * self.n_gates - 1)
 
 
 def stage_a_circuit(ring, gate_points):

@@ -22,7 +22,7 @@ excluded with `-m "not slow"`"). Run everything from the repo root.
 
 ## Commands
 
-Fast subset (skips the `slow` marker — 211 of 275 tests collected;
+Fast subset (skips the `slow` marker — 242 of 309 tests collected;
 within `test_stage_b_integration.py` this keeps 27 of 91):
 
 ```bash
@@ -66,7 +66,7 @@ python3 smoke_nine_wire.py             # root launcher, same behavior
 
 - The slow full-size Stage B cases dominate: on the reference machine
   (Python 3.13, no Sage) the full suite `-m ""` took **~7–10 minutes**
-  (historical runs: 428–551 s for 270–275 tests), and
+  (historical runs: 428–551 s for 270–309 tests), and
   `test_stage_b_integration.py` alone ~6 minutes. The fast subset is
   much quicker, but individual Stage B setup fixtures are not instant —
   no test is claimed to finish "in seconds".

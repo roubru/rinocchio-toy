@@ -35,8 +35,8 @@ checks.
 
 ### BGV-style FHE
 
-Per [../encoding_bgv.py](../rinocchio/encoding_bgv.py): `sk = s ←$ {0,1}^n`
-(binary, not ternary — a deliberate deviation), `pk = (a·s + t·e, −a)`,
+Per [../encoding_bgv.py](../rinocchio/encoding_bgv.py): `sk = s ←$ {-1,0,1}^n`
+(ternary, the usual HE choice), `pk = (a·s + t·e, −a)`,
 messages are arbitrary plaintext ring elements of `R_t` (an integer is
 the constant polynomial). `Eval` offers `add`, `scalar_mult` and a
 relinearized `multiply` against the public switch key `evk` (8 digit
@@ -67,7 +67,8 @@ and Regev-encoded words is trusted, not proven.
 | `q` | `72057594037928897` | BGV ciphertext modulus; a 57-bit prime slightly above `2⁵⁶`, `≡ 1 mod 64`; doubles as the QRP ring modulus (Sec. 7.3 ring match) |
 | `Q` | `2¹⁹⁰ + 51` | Regev encoding ciphertext modulus — the window for the blinding combinations |
 
-Demo 4 instead uses `t = 256`, `q = q_enc = 2³²`, `Q = 2¹²⁷ − 1`,
+Demo 4 instead uses `t = 256`, `q = q_enc = 72057594037928897`
+(the same split prime as Stage A), `Q = 2¹⁹⁰ + 51`,
 `n = 32`, `depth = 1` (its circuit is linear).
 
 ## Stage A: the nine-element proof over the ciphertext ring
@@ -111,8 +112,14 @@ The prover also has an optional **zero-knowledge mode**
 uniform deltas blind `A`, `B`, `C` and `F` through the `Tblind[side]`
 CRS columns and shift the plaintext quotient `H` to
 `H + δv·W + δw·V + δv·δw·T − δy`. The verifier equations are
-unchanged; the ZK guarantee is computational, not statistical
-([zero_knowledge.md](zero_knowledge.md)).
+unchanged. This mode establishes NO zero-knowledge guarantee: a proof
+slot's a-vector is an exact linear combination of the public CRS
+columns' a-vectors (the linear-only `Eval` adds no fresh randomness),
+so an observer can solve for the blinding deltas and the wire
+coefficients from the proof and public package alone
+(zero_knowledge.md; the regression test
+`tests/test_malicious_prover.py::test_zk_a_part_solve_expected_to_succeed`
+demonstrates the leak).
 
 ### What the raw triple actually decrypts to
 
@@ -147,7 +154,8 @@ figures above come from actual runs.
 K = len(circuit.mid_wires) + 1 + circuit.power_degree() + 5
 ```
 
-where `power_degree() = n_gates + max_quotient_degree() + 1 = 2·gates − 1`
+where `power_degree() = max(g − 2, 2g − 1)` (`g` = number of gates) —
+for every toy gate count in use the `2g − 1` branch is the maximum
 (computed from the circuit, never hardcoded — there is **no** fixed
 `K = 128`), and the `+5` slack covers the three zero-knowledge blinder
 columns (one `Tblind[side]` per side, coefficient `δ_side < q`) plus the
@@ -158,15 +166,16 @@ This is an implemented parameter check (the constructor asserts
 `alpha_max ≥ 1`), **not a proof of a worst-case bound** on every prover
 combination.
 
-One documented mismatch, flagged for separate review: setup assumes
-`|e| ≤ noise_bound = 4` when sizing the window, but the implemented
-Regev sampler is a two-binomial stand-in, not a hard-bounded sampler.
-A 3·10⁶-sample measurement at the Demo 3 parameters (`σ = 1`, `b = 64`,
-scale `2σ/√b`) reached `|e| ≤ 7` — above the assumed 4 (the sampler's
-theoretical support is `±2·32`, so no hard bound of 4 is guaranteed by
-construction). Runs pass because `Q ≈ 2¹⁹⁰` leaves orders of magnitude
-of margin, but the documented budget and the sampler's real reach
-disagree; nothing here was retuned or truncated to hide it.
+Noise-budget note (updated with the sampler fixes): the Regev sampler
+is a two-binomial stand-in whose HARD support is
+`noise_support(σ) = 16·σ` for integer σ (its std is `√2·σ`, so std-
+based budgets would be wrong; the support is what every budget uses).
+`RegevParams` now asserts the support-based window
+`16·σ·bound·q < Q/4` and picks the default `σ = Q/(128·bound·q)`, a
+factor-8 margin. The verifier additionally rejects any decoded proof
+slot whose centered inner value leaves the `Q/2` centering window
+(a tighter per-slot noise bound is documented as not implementable in
+`NineWireSession.verify`).
 
 ## Stage B: the relinearized pair (project extension)
 
@@ -237,12 +246,17 @@ Stage A / Demo 3 (cardiac output, also the benchmark parameters):
 | Ring `n` | `32` | negacyclic length |
 | Encoding `Q` | `2¹⁹⁰ + 51` | Regev ciphertext modulus |
 | Encoding `depth` / `σ` | `3` / `1` | explicit small noise; budget asserted by `RegevParams` |
-| Blinding | `alpha·beta < Q/(2·K·q²·(q·E + q))` | `K` from the circuit (10 here), see above |
+| Blinding | `alpha·beta < Q/(2·K·q²·(q·E + q))` | `K` from the circuit (14 here), see above |
 
-Demo 4 (two-layer VC, linear circuit): `t = 256`, `q = q_enc = 2³²`,
-`n = 32`, `Q = 2¹²⁷ − 1`, `depth = 1`, `σ = auto = 16777216`
-(= `Q/(4·(q−1)²·n)`); inputs `sys=120`, `dia=90` (`3·MAP = 300`,
-divisible by 3); toy CRS units `s=7`, `rv=13`, `rw=17`, `β=3`.
+Demo 4 (two-layer VC, linear circuit): `t = 256`, `q = q_enc =
+72057594037928897`, `n = 32`, `Q = 2¹⁹⁰ + 51`, `depth = 1`, `σ = 1`
+(auto, `Q/(128·bound·q)`); inputs `sys=120`, `dia=90` (`3·MAP = 300`,
+divisible by 3); the CRS blinding factors are sampled fresh uniform
+units (the old toy constants `s=7`, `rv=13`, `rw=17`, `β=3` are gone);
+the CRS carries 17 blinded columns on the current checkout.  With every
+wire public the proof has no witness content and the verifier does more
+work than recomputing `c_sys + 2·c_dia` itself — this demo is not a
+succinctness demo.
 
 Demo 1 (Fig. 2 over `GR(2⁸,2)`): `q = 256`, `Q = 2⁶¹ − 1`, `n = 64`,
 `depth = 1`; requires Sage.

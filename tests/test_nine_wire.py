@@ -160,8 +160,8 @@ def test_all_nine_values_decode_to_expected(stack):
               for k, el in {**stack.wv, **stack.wit}.items()}
     dec = _decode_all(vk, stack.proof)
     ry = [ring.eval_at(vk.r_y, c) for c in range(N)]
-    alpha = {"A": vk.alpha_v, "B": vk.alpha_w, "C": vk.alpha_y,
-             "D": vk.alpha_h}
+    alpha = {"A": vk.alpha_v_coords, "B": vk.alpha_w_coords,
+             "C": vk.alpha_y_coords, "D": vk.alpha_h_coords}
     for c in range(N):
         tau_c = ring.eval_at(vk.tau, c)
         # interpolate per-gate side values over the Lagrange basis;
@@ -199,11 +199,13 @@ def test_all_nine_values_decode_to_expected(stack):
                         for k in circuit.mid_wires) % q
         assert Ym_direct == _peval(Ym, tau_c, q)
         assert dec["D"][c] == _peval(H, tau_c, q)
-        # alpha hats and the beta span equation
+        # alpha hats and the beta span equation (factors are uniform
+        # ring units: per-CRT-coordinate scalars)
         for name in ("A", "B", "C", "D"):
-            assert dec[name + "_hat"][c] == alpha[name] * dec[name][c] % q
-        assert dec["F"][c] == vk.beta * (dec["A"][c] + dec["B"][c]
-                                         + dec["C"][c]) % q
+            assert dec[name + "_hat"][c] == alpha[name][c] * dec[name][c] % q
+        beta = vk.beta_coords[c]
+        assert dec["F"][c] == beta * (dec["A"][c] + dec["B"][c]
+                                      + dec["C"][c]) % q
 
 
 # --- 3. Three-side circuit: the intermediate wire contributes to A, B AND C ---
@@ -271,11 +273,13 @@ def test_public_package_roundtrip_proves_and_verifies(stack):
     assert NineWireSession(vk2, stack.wv).verify(proof3) is True
 
 
-# `beta` is PUBLIC in the proving package (format version 2): it is a
-# plaintext application-layer scalar the verifier never needs in secret
-# (the F element carries beta * (A + B + C) in the clear), so it is
-# deliberately absent from the secret-name list.
-_SECRET_NAMES = {"enc_sk", "tau", "r_v", "r_w", "r_y", "alpha"}
+# `beta` is SECRET in the proving package (format version 3): it is a
+# uniform unit of R (paper Thm. 6) and never serialized -- the Span
+# columns carry beta * (A + B + C) only encrypted.  The scan checks
+# KEY NAMES, so beta is covered by the "alpha"-prefix check only via
+# its own column names; the value scan below covers the secret VALUES
+# (enc_sk, tau) that have no public counterpart.
+_SECRET_NAMES = {"enc_sk", "tau", "r_v", "r_w", "r_y", "alpha", "beta"}
 
 
 def _scan_secret_names(obj, path="root"):
@@ -295,7 +299,12 @@ def test_public_package_excludes_secrets(stack):
     pub_text = nwk.serialize_proving_key(stack.pk)
     _scan_secret_names(json.loads(pub_text))
     for label, vec in (("enc_sk", stack.vk.enc.sk),
-                       ("tau", stack.vk.tau)):
+                       ("tau", stack.vk.tau),
+                       ("alpha_v", stack.vk.alpha_v),
+                       ("alpha_w", stack.vk.alpha_w),
+                       ("alpha_y", stack.vk.alpha_y),
+                       ("alpha_h", stack.vk.alpha_h),
+                       ("beta", stack.vk.beta)):
         for comp in vec:
             assert re.search(rf"(?<!\d){comp}(?!\d)", pub_text) is None, \
                 f"public package embeds a secret component ({label})"

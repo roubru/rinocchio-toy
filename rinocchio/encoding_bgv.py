@@ -4,7 +4,7 @@ asymmetric, two-component form, per the user's BGV write-up (Bitdefender
 
     Ring:        R_q = Z_q[X]/(X^n + 1), n a power of 2;
                  plaintext space R_t built respectively, chain q > t > m.
-    KeyGen:      sk = s <-$ U {0, 1}[X]   (binary secret polynomial)
+    KeyGen:      sk = s <-$ U {-1, 0, 1}[X]   (ternary secret polynomial)
                  a <-$ U R_q,  e <-$ chi   (small, coefficient-wise)
                  pk = (pk0, pk1),  pk0 = a*s + t*e,  pk1 = -a
     Enc(m):      m(X) <- R_t ANY plaintext ring element (an integer m
@@ -24,10 +24,13 @@ unbiased uniform randomness via secrets.SystemRandom -- a FRESH CSPRNG
 draw per call (getrandbits over the OS entropy pool), NOT a single
 os.urandom-seeded Random reused across draws -- independent of any demo
 seeding.
-The write-up's "{-1, 0, 1}" secret choices are read as shorthand and NOT
-copied: a uniform ternary secret is weak (the ternary secret distribution
-loses ~ log2(3) bits per coordinate against LWE attacks), so s and u use
-the full binary set {0, 1}^n instead.  The noise e, e0, e1 stay SMALL
+The secret s is TERNARY {-1, 0, 1}, the usual homomorphic-encryption
+choice (an earlier revision used binary {0, 1}^n instead, claiming the
+ternary distribution "loses ~log2(3) bits per coordinate" -- that was
+backwards: binary carries 1 bit per coordinate of entropy, ternary
+log2(3) ~ 1.58, so ternary is the STRONGER per-coordinate choice).
+Ternary also keeps the relin-key message coefficients of s^2 within the
+slot-decomposition range with less slack.  The noise e, e0, e1 stay SMALL
 (centered binomial, |e| <= 64): the write-up's "chi is the gaussian
 distribution" is a real requirement, not shorthand -- with q > t the
 scheme only decrypts when the centered error is small relative to q, and
@@ -68,8 +71,9 @@ Relinearization (key switching)
 -------------------------------
 The switch key is a list of digit slots.  Slot k encrypts the SQUARE of
 the secret, scaled by the digit weight: its message is s^2 * B^k mod q
-(s^2 is the exact negacyclic square of the binary secret polynomial --
-its coefficients are bounded by n, hence a valid plaintext for n < t),
+(s^2 is the exact negacyclic square of the ternary secret polynomial --
+its coefficients are bounded by 2n; the message is never DECRYPTED mod t
+-- it is folded homomorphically, so no t > n restriction is needed),
 and its "encryption" is a fresh LWE sample under the SAME secret s:
 
     A_k <-$ U R_q,   E_k <-$ chi,   B_k = A_k * s + t*E_k + s^2*B^k.
@@ -92,19 +96,22 @@ Decrypting the result, the d2_k * A_k part cancels against c1*s exactly
 which is exactly the extra s^2 factor the tensor product introduced --
 the fold that turns the 3-component tensor into a 2-component
 encryption of the product.  The only noise add-ons are the slot noises
-d2_k * t*E_k, whose coefficients are bounded by n*B*t*64 -- SMALL next
-to the tensor terms because the digits are base-B, not full-size.
+d2_k * t*E_k: per slot the coefficients are bounded by n*B*t*64, and
+ALL nd slots together by nd*n*B*t*64 -- SMALL next to the tensor terms
+because the digits are base-B, not full-size.
 
 Noise budget (multiply-capable toy parameters)
 ----------------------------------------------
 chi is a centered binomial with |e| <= 64 (hard bound).  Decryption
 centers c0 + c1*s mod q coefficient-wise and reduces mod t: exact
 whenever every centered coefficient is below q/2.  The binding budget
-after one multiplication is the key-switch term n*B*t*64 (B = 2^8,
-t = 2^8, n = 32 -> 2^29) plus the fresh-encryption terms; the defaults
-for multiplication (t = 2^8, q = 2^56, n = 32) leave a margin of many
-orders of magnitude, verified empirically by the tests rather than
-trusted from the algebra alone.  The additive-only demo parameters
+after one multiplication is the key-switch term: each of the nd digit
+slots (nd = 8 at q ~ 2^56 with base 2^8 -- the digit slots must NOT be
+dropped from the count) contributes n*B*t*64, i.e. the total is
+nd*n*B*t*64 (B = 2^8, t = 2^8, n = 32, nd = 8 -> 2^32).  The defaults
+for multiplication (t = 2^8, q = 2^56, n = 32) still leave a margin of
+many orders of magnitude, verified empirically by the tests rather
+than trusted from the algebra alone.  The additive-only demo parameters
 (t = 2^8, q = 2^32) keep hundreds of adds of headroom.
 """
 
@@ -229,7 +236,7 @@ class BGVEncryption:
     def _pmul(self, f, g):
         return _pmul(f, g, self.p.n, self.p.q)
 
-    # -- KeyGen: s <-$ U {0,1}[X], a <-$ U R_q, e <-$ chi,
+    # -- KeyGen: s <-$ U {-1,0,1}[X], a <-$ U R_q, e <-$ chi,
     #            pk = (a*s + t*e, -a) -------------------------------------
     def keygen(self):
         # A fresh secret invalidates ANY relinearization key built under
@@ -238,7 +245,9 @@ class BGVEncryption:
         self._evk = None
         self._relin_base_bits = 8
         n, t, q = self.p.n, self.p.t, self.p.q
-        self.sk = _uniform_vector(2, n)                      # s in {0,1}^n
+        # s in {-1, 0, 1}^n (ternary, the usual HE choice; log2(3) ~ 1.58
+        # bits per coordinate, MORE entropy than the old binary choice)
+        self.sk = [_TRNG.choice((-1, 0, 1)) for _ in range(n)]
         a = _uniform_vector(q, n)
         e = [_noise() for _ in range(n)]
         as_ = self._pmul(a, self.sk)
@@ -246,7 +255,9 @@ class BGVEncryption:
                    tuple((-x) % q for x in a))
         return {"sk": self.sk, "pk": self.pk}
 
-    # -- secret square s^2 (exact negacyclic square, coefficients <= n) ---
+    # -- secret square s^2 (exact negacyclic square; for a TERNARY
+    # secret each product s_i*s_j is in {-1, 0, 1} and each output
+    # coefficient sums at most 2n terms, so |coeff| <= 2n) ---
     def _secret_square(self):
         n = self.p.n
         s2 = [0] * n
@@ -272,9 +283,14 @@ class BGVEncryption:
         if self.sk is None:
             raise RuntimeError("call keygen() before relin_key()")
         n, q, t = self.p.n, self.p.q, self.p.t
-        if n >= t:
-            raise ValueError("s^2 coefficients (<= n) must be valid "
-                             "plaintexts: need t > n")
+        # NO t > n restriction (review item 9): an earlier version
+        # required it because "s^2 coefficients (<= n) must be valid
+        # plaintexts", but the key-switching slot's message
+        # s^2*B^k mod q is never DECRYPTED mod t -- each slot is just a
+        # fresh LWE sample whose message is folded homomorphically, and
+        # the fold identity  sum_k B^k * d2_k * s^2 = d2 * s^2  holds
+        # over Z_q for ANY message size.  The slot messages only need
+        # to live in Z_q, which they always do.
         B, nd, _m, _cov = relin_layout(q, base_bits)
         s2 = self._secret_square()          # SECRET SIDE: keygen only
         evk = []

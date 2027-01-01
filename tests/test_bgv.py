@@ -79,8 +79,9 @@ class TestRoundtrip:
 
 
 class TestKeyProperties:
-    def test_sk_is_binary(self, keys):
-        assert all(b in (0, 1) for b in keys["sk"])
+    def test_sk_is_ternary(self, keys):
+        # ternary {-1, 0, 1}: the usual HE secret choice (review item 9)
+        assert all(b in (-1, 0, 1) for b in keys["sk"])
 
     def test_pk_shape(self, keys, params):
         pk0, pk1 = keys["pk"]
