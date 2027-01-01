@@ -87,6 +87,22 @@ def main():
           not open_stage_a_session(vk, ring, ct, ctp, bad_out
                                    ).verify(proof))
 
+    # zero-knowledge mode (paper Sec. 5.1): the same statement and
+    # witness, blinded per proof; the verifier is UNCHANGED
+    t0 = time.time()
+    zk_proof = prover.build_proof(wires, {8: w}, zero_knowledge=True)
+    print(f"prove (zk): {time.time() - t0:.2f}s")
+    print(f"honest verify (zk): "
+          f"{open_stage_a_session(vk, ring, ct, ctp, out).verify(zk_proof)}")
+    print("zk proof differs from plain:", zk_proof != proof)
+    print("zk proof differs across draws:",
+          zk_proof != prover.build_proof(wires, {8: w},
+                                         zero_knowledge=True))
+    print("zk proof, wrong statement rejected:",
+          not open_stage_a_session(vk, ring, ct, ctp,
+                                   (ring.add(out[0], elt(1)), out[1],
+                                    out[2])).verify(zk_proof))
+
     # random plaintext pairs, with nonconstant coefficients in the
     # input ciphertexts
     fails = 0

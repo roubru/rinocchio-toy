@@ -20,7 +20,10 @@ arguments and output format:
 
 (`--reps` defaults to 5; `--seed` defaults to 20261231 and controls the
 QRP ring/CRS randomness only; `--diagnostics` adds an untimed observed
-H-degree pass and one diagnostic-response size sample.)
+H-degree pass and one diagnostic-response size sample; `--zk` adds an
+untimed pass comparing the zero-knowledge proving mode against the
+plain mode on Stage A — every ZK proof is validated with the unchanged
+verifier and checked to differ from the plain proof.)
 
 ## Environment
 

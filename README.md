@@ -1,7 +1,7 @@
 # Rinocchio Toy — Regev-style Encoding + BGV-style FHE
 
-An educational, **non-zero-knowledge**, **honest-prover**,
-**designated-verifier** toy implementation of the Rinocchio SNARK from
+An educational, **honest-prover**, **designated-verifier** toy
+implementation of the Rinocchio SNARK from
 *"Rinocchio: SNARKs for Ring Arithmetic"*
 (Ganesh, Nitulescu, Soria-Vazquez — IACR ePrint 2021/322; the local
 `ganesh2021.pdf` is untracked), instantiated with the paper's Section 7
@@ -10,13 +10,20 @@ BGV-style FHE layer. The point is to show that a **key-less server** can
 compute on encrypted data and attach a genuine Rinocchio proof that a
 client verifies **before** decrypting.
 
-**Scope limits, stated up front.** No zero-knowledge: the designated
-verifier learns all decoded proof plaintexts. Honest-prover only: no
+The nine-element proof has an optional **zero-knowledge mode**
+(paper Sec. 5.1: per-proof uniform deltas enter the side elements and
+the quotient via the `Tblind` CRS columns) — computational ZK against
+adversaries without the verification key, not statistical, and not
+enabled in the demos by default
+([docs/zero_knowledge.md](docs/zero_knowledge.md)).
+
+**Scope limits, stated up front.** Honest-prover only: no
 malicious-prover soundness analysis. Designated-verifier: verification
-needs the verifier's secret keys. **Toy parameters**: small dimensions
-and toy noise distributions — this demonstrates protocol data flow,
-not production security or performance. Stage B's relinearization
-circuit is a project extension, not a paper construction
+needs the verifier's secret keys, which also means the ZK mode is
+**computational**, not statistical. **Toy parameters**: small
+dimensions and toy noise distributions — this demonstrates protocol
+data flow, not production security or performance. Stage B's
+relinearization circuit is a project extension, not a paper construction
 ([docs/paper-mapping.md](docs/paper-mapping.md)).
 
 ## Quick start (no Sage needed)

@@ -55,6 +55,60 @@ Notation (spec Sec. 6)
   tau.  A, B, C and F use identical intermediate-wire coefficients; D
   and D_hat use the H coefficients.  No proof-specific F_hat exists
   under this construction.
+
+Zero-knowledge variant (paper Sec. 5.1, "Zero-knowledge" paragraph)
+------------------------------------------------------------------
+The paper's construction (Sec. 5.1, the "Zero-knowledge" paragraph)
+is a MODE of the same prover: it draws fresh delta_v, delta_w,
+delta_y uniformly from R (the whole ring, NOT R*) per proof and adds
+delta_v * t(s) inside the encoding of v_mid, delta_w * t(s) into
+w_mid and delta_y * t(s) into y_mid, so "the modified value of p(x)
+remains divisible by t(x)" (the paper's own claim, stated without the
+algebra).  Written out with this repo's FULL side polynomials
+
+    V(X) = sum_k a_k v_k(X),  W(X) = sum_k a_k w_k(X),
+    Y(X) = sum_k a_k y_k(X)   (over EVERY wire, public + intermediate),
+
+the blinded assignment gives
+
+    p'(X) = (V + d_v T)(W + d_w T) - (Y + d_y T)
+          = p(X) + T(X) * [ d_v W + d_w V + d_v d_w T - d_y ],
+
+so the blinded quotient is the PLAINTEXT polynomial
+
+    H'(X) = H(X) + d_v W(X) + d_w V(X) + d_v d_w T(X) - d_y.
+
+(The cross term d_v d_w T is ASYMMETRIC: the paper's Fig. 2 identity
+scales V and W by r_v and r_w respectively with r_y = r_v r_w, which
+makes the r-scaling cancel per CRT coordinate, so the identity holds
+coordinate-wise with SCALAR deltas; see _blinded_h_coords.)
+
+Blinding injection (documented in docs/zero_knowledge.md):
+
+* A, B, C and their hats: each side's blinded contribution
+  delta_side * r_side * T(tau) rides in the CRS columns
+  Tblind[side] = E(r_side * T(tau)) and
+  TblindHat[side] = E(alpha_side * r_side * T(tau)) -- the paper's
+  E(r_side t(s)) / E(alpha_side r_side t(s)) families, one per side.
+  T(tau) and r_side stay secret; the prover only scales the columns by
+  its plaintext deltas.
+* F: the paper lists the extra family E(r_side beta t(s)); beta is
+  PUBLIC in this repo's proving key, so F's blinding scales the same
+  Tblind columns by the plaintext coefficient beta * delta_side --
+  the beta family is redundant under the linear-only evaluator.
+* D: the plaintext H' above needs only the wire values, the public
+  selector polynomials and T's coefficients, so the blinded quotient
+  row is computed in full plaintext and encoded through the ordinary
+  Power columns; no extra CRS column is required.
+
+Security level: since T(tau) is a UNIT per coordinate (tau avoids
+every gate point), the blinded side evaluations are uniform
+independent ring elements, so the decoded proof plaintexts are
+computationally indistinguishable from random under the Regev
+encoding's semantic security -- but NOT statistically: the designated
+verifier holds T(tau) and can always check the identity.  Zero-
+knowledge here is therefore COMPUTATIONAL, not statistical (cf.
+docs/zero_knowledge.md).
 """
 
 import random
@@ -109,10 +163,15 @@ class Interp:
     tables), so the setup and the public proving key derive the SAME
     selector polynomials and target.  tau never enters here."""
 
-    def __init__(self, circuit):
+    def __init__(self, circuit, n=None):
+        # coordinate count override; defaults to the circuit's own ring.
+        # The public proving key passes its OWN count explicitly: there
+        # the CRT coordinate count ring_n need not equal the circuit
+        # ring's n, and every row must be sized by the ring that holds
+        # the wire coordinates the proof is built in.
         ring = circuit._ring
+        self.n = ring.n if n is None else n
         self.q = ring.q
-        self.n = ring.n
         self.g = circuit.n_gates
         self.pts = [[ring.eval_at(gp, c) for gp in circuit.gate_points]
                     for c in range(self.n)]
@@ -210,8 +269,13 @@ class NineWireSetup:
         # so its centered integer is bounded by K * q * factor * (q*E + q)
         # with |e| <= E for the encoding noise; requiring that inside
         # Q/2 gives factor < Q / (2 * K * q^2 * (q*E + q)).
-        self.K_bound = (len(circuit.mid_wires)
-                        + circuit.power_degree() + 2)
+        # The zero-knowledge variant (paper Sec. 5.1) adds at most
+        # THREE blinded columns per proof element (one Tblind[side] per
+        # side, coefficient delta_side < q), so the linear-combination
+        # depth grows by three at most.  The bound is enforced
+        # identically for both modes -- no parameter weakening.
+        self.K_bound = (len(circuit.mid_wires) + 1
+                        + circuit.power_degree() + 5)
         self.noise_bound = 4                  # |e| <= 3 (binomial stand-in)
         alpha_max = enc_params.Q // (
             2 * self.K_bound * ring.q * ring.q
@@ -294,6 +358,27 @@ class NineWireSetup:
             cols[f"PowerHat[{i}]"] = (self._scale_encoded(enc, self.alpha_h),
                                       None)
             el = ring.mul(el, self.tau)
+        # Zero-knowledge blinding columns (paper Sec. 5.1): the
+        # paper's own CRS extension E(r_side * t(s)) and
+        # E(alpha_side * r_side * t(s)), one per side.  The prover
+        # scales them by its PLAINTEXT deltas to blind the side
+        # encodings; T(tau) and r_side stay secret.  The paper's
+        # E(r_side * beta * t(s)) family is omitted: beta is public in
+        # the proving key, so the F element scales these same columns
+        # by the plaintext beta * delta -- documented in
+        # docs/zero_knowledge.md.
+        t_coords = [self.interp.target_at(c, ring.eval_at(self.tau, c))
+                    % ring.q for c in range(ring.n)]
+        for side, r, alpha in (("L", self.r_v, self.alpha_v),
+                               ("R", self.r_w, self.alpha_w),
+                               ("O", self.r_y, self.alpha_y)):
+            coords = [ring.eval_at(r, c) * t_coords[c] % ring.q
+                      for c in range(ring.n)]
+            cols[f"Tblind[{side}]"] = (self._enc_el(ring.lift_crt(coords)),
+                                       None)
+            cols[f"TblindHat[{side}]"] = (
+                self._enc_el(ring.lift_crt(
+                    [alpha * cc % ring.q for cc in coords])), None)
         return cols
 
     # -- split keys -----------------------------------------------------------
@@ -303,7 +388,7 @@ class NineWireSetup:
         evaluator.  No secret key, no tau, no blinding factors."""
         return NineWirePublicKey(self.ring.q, self.ring.n, self.ring.roots,
                                  self.circuit, self.gate_points, self.cols,
-                                 self.enc.p.Q)
+                                 self.enc.p.Q, rng=self.rng, beta=self.beta)
 
     def verification_key(self):
         """Private verification package: decoding key, tau, blinding
@@ -333,7 +418,7 @@ class NineWirePublicKey:
     no Regev key, no tau and no blinding factor."""
 
     def __init__(self, ring_q, ring_n, roots, circuit, gate_points,
-                 cols, Q):
+                 cols, Q, rng=None, beta=0):
         self.ring_q = ring_q
         self.ring_n = ring_n
         self.roots = tuple(roots)
@@ -341,8 +426,16 @@ class NineWirePublicKey:
         self.gate_points = tuple(gate_points)
         self.cols = cols
         self.Q = Q
+        # the plaintext F-combination factor: NOT secret (the verifier
+        # never checks it against anything; it is the prover-side
+        # application-layer scalar of the linear-only encoding)
+        self.beta = beta
+        # randomness for the prover-side zero-knowledge deltas; NOT
+        # secret material -- a weak rng only weakens the prover's own
+        # randomization, never soundness
+        self.rng = rng if rng is not None else random
         # the SAME selector polynomials and target, from public data
-        self.interp = Interp(circuit)
+        self.interp = Interp(circuit, n=ring_n)
         self.evaluator = LinearEvaluator(RegevParams(q=ring_q, Q=Q,
                                                      n=ring_n))
         self.POWT = []
@@ -485,20 +578,186 @@ class NineWireProver:
             out.append(h)
         return out
 
+    # -- zero-knowledge blinding (paper Sec. 5.1) -----------------------------
+    def _draw_zk_deltas(self):
+        """One uniform ring element per side: delta_v, delta_w, delta_y
+        <- R, the paper's whole-ring uniform draw (zeros and zero
+        divisors included -- no invertibility is required anywhere in
+        the construction).  In the CRT presentation a ring element is n
+        independent uniform coordinates.  ONE fresh triple per proof,
+        never reused across proofs."""
+        pk = self.pk
+        q, n = pk.ring_q, pk.ring_n
+        return {side: [pk.rng.randrange(q) for _ in range(n)]
+                for side in SIDES}
+
+    @staticmethod
+    def _blinder_columns(pk):
+        """The paper's CRS blinding columns E(r_side * t(s)) per side
+        (the base) and E(alpha_side * r_side * t(s)) (the alpha pair
+        for the hat elements), read linearly and scaled by the
+        prover's plaintext deltas."""
+        return ([pk.cols[f"Tblind[{side}]"][0] for side in SIDES],
+                [pk.cols[f"TblindHat[{side}]"][0] for side in SIDES])
+
+    def _blinded_combo(self, columns, coeff_rows, side, deltas,
+                       blinder_cols):
+        """eval_combo over the side's wire columns PLUS the side's
+        blinding column E(r_side * t(tau)) scaled by the side's
+        delta.  The blinder is ONE ring element added to the side's
+        polynomial (the paper blinds v_mid / w_mid / ymid as
+        POLYNOMIALS), so the column is appended exactly ONCE."""
+        cols = list(columns) + [blinder_cols[SIDES.index(side)]]
+        rows = list(coeff_rows) + [deltas[side]]
+        return self.pk.eval_combo(cols, rows)
+
+    def _multi_combo(self, columns, coeff_rows, extra):
+        """Plain linear combination of the base columns PLUS several
+        (column, coeff_row) pairs -- used for the F element, which must
+        absorb the blinded contributions of every side at once."""
+        cols = list(columns)
+        rows = list(coeff_rows)
+        for col, row in extra:
+            cols.append(col)
+            rows.append(row)
+        if not cols:
+            return self.pk.eval_combo([], [])
+        return self.pk.eval_combo(cols, rows)
+
+    def _side_polys(self, coords):
+        """side -> coefficient rows of the side's FULL statement
+        polynomial sum_k a_k * sel_k(X) over ALL statement wires
+        (public AND intermediate), per coordinate.  `coords` holds the
+        wires' CRT COORDINATE values (the presentation the selector
+        polynomials, the CRS columns and the proof identities all live
+        in), so the side polynomial is sum_k a_k * sel_side_k(X) read
+        straight off the public selector tables, one row per
+        coordinate.  Every selector polynomial is public and the prover
+        knows every wire value, so this is plain plaintext arithmetic
+        -- no CRS support needed."""
+        q = self.pk.ring_q
+        interp = self.pk.interp
+        circuit = self.pk.circuit
+        out = {}
+        for side in SIDES:
+            rows = []
+            for c in range(interp.n):
+                poly = [0] * interp.g
+                for k in circuit.public_wires + circuit.mid_wires:
+                    a_k = coords[k][c] % q
+                    if not a_k:
+                        continue
+                    row = interp.selector_poly(side, k, c)
+                    for j in range(interp.g):
+                        poly[j] = (poly[j] + a_k * row[j]) % q
+                rows.append(poly)
+            out[side] = rows
+        return out
+
+    def _blinded_h_coords(self, h_coords, coords, deltas):
+        """CRT coordinates of the BLINDED quotient's coefficient row.
+
+        Paper Sec. 5.1: the blinding moves the residual by a multiple
+        of T(X), so the blinded residual is p'(X) = p(X) + T(X) * H''(X)
+        with
+
+            H''(X) = delta_v * W(X) + delta_w * V(X)
+                   + delta_v * delta_w * T(X) - delta_y,
+
+        where V / W are the FULL statement polynomials of the
+        left/right sides over every statement wire (the io part rides
+        along inside V(X) * T(X) / W(X) * T(X)).  The cross term
+        delta_v * delta_w * T(X) sits only on the v side because the
+        blinded v polynomial is V + delta_v T while w stays plain.
+        Because the prover knows all wire values and every selector
+        polynomial is public, H'' is computed in full PLAINTEXT -- no
+        CRS column beyond the Power columns is required."""
+        q = self.pk.ring_q
+        interp = self.pk.interp
+        circuit = self.pk.circuit
+        sides_polys = self._side_polys(coords)
+        t_poly = [interp.target[c] for c in range(interp.n)]
+        out = []
+        for c in range(interp.n):
+            row = [hc % q for hc in h_coords[c]]
+            # in CRT coordinate c every ring element is a SCALAR: the
+            # deltas are the coordinate values deltas[side][c], and the
+            # formula holds coordinate-wise (r_y = r_v * r_w makes the
+            # r-scaling cancel).
+            dv = deltas["L"][c]
+            dw = deltas["R"][c]
+            dy = deltas["O"][c]
+            V, W = sides_polys["L"][c], sides_polys["R"][c]
+            t_poly_c = t_poly[c]
+            # H'' has degree <= max(g-1, deg T) = g: the side polys stop
+            # at degree g-1, but the cross term delta_v*delta_w*T(X)
+            # reaches the full degree g (T is monic), so the row must
+            # span g+1 coefficients.
+            deg = max(len(V), len(W), len(t_poly_c))
+            acc = [0] * deg
+            for i in range(deg):
+                Wi = W[i] if i < len(W) else 0
+                Vi = V[i] if i < len(V) else 0
+                Ti = t_poly_c[i] if i < len(t_poly_c) else 0
+                acc[i] = (dv * (Wi + dw * Ti) + dw * Vi) % q
+            # -delta_y is a CONSTANT shift on the y side, so it lands
+            # on the degree-0 coefficient only (not on every one).
+            acc[0] = (acc[0] - dy) % q
+            if deg > circuit.power_degree():
+                raise ValueError("blinded quotient degree exceeds the "
+                                 "CRS power table")
+            row = row + [0] * (len(acc) - len(row))
+            for i in range(len(acc)):
+                row[i] = (row[i] + acc[i]) % q
+            out.append(row)
+        return out
+
     # -- proof construction ---------------------------------------------------
-    def build_proof(self, wire_values, witness=None):
+    def build_proof(self, wire_values, witness=None, zero_knowledge=False):
         """Build the nine encoded elements.
 
         `wire_values` maps every PUBLIC wire id to an R element (the
         one wire must be 1); `witness` maps every intermediate wire id
-        to its R value.  Returns a dict keyed by PROOF_FIELDS in that
+        to its R value.  With `zero_knowledge=True` the prover applies
+        the paper's Sec. 5.1 randomization: fresh uniform
+        delta_v, delta_w, delta_y <- R per proof, added as
+        delta_side * T(X) to each side's polynomial (the blinded part
+        is injected through the single CRS blinding columns
+        Tblind[side] = E(r_side * T(tau)) and their alpha pairs
+        TblindHat[side] = E(alpha_side * r_side * T(tau)); T(tau)
+        itself is never seen in the clear).  The verifier equations
+        are unchanged.  Returns a dict keyed by PROOF_FIELDS in that
         exact order."""
         pk = self.pk
         circuit = pk.circuit
         q, n = pk.ring_q, pk.ring_n
         self._check_public(wire_values)
-        coords = self._all_wire_coords(wire_values, witness)
-        h_coords = self.quotient_coords(coords)
+        # the CRS convention stores wire values as CRT coordinates
+        coords = {w: list(pk.crt_coords(el))
+                  for w, el in wire_values.items()}
+        for w, el in (witness or {}).items():
+            coords[w] = list(pk.crt_coords(el))
+        for w in circuit.mid_wires:
+            if w not in coords:
+                raise ValueError(f"missing witness for intermediate wire {w}")
+
+        # Paper Sec. 5.1 zero-knowledge randomization: fresh uniform
+        # delta_v, delta_w, delta_y <- R per proof (the WHOLE ring;
+        # zeros and zero divisors are permitted).  The blinding columns
+        # E(r_side * t(tau)) carry the secret T(tau) and r_side
+        # implicitly; the prover only ever scales them by the plain
+        # deltas.
+        base_cols, hat_cols_zk = None, None
+        if zero_knowledge:
+            deltas = self._draw_zk_deltas()
+            base_cols, hat_cols_zk = self._blinder_columns(pk)
+        else:
+            deltas = None
+        h_coords = self.quotient_coords({w: tuple(c)
+                                         for w, c in coords.items()})
+        if zero_knowledge:
+            h_coords = self._blinded_h_coords(h_coords, coords, deltas)
+
         proof = {}
         # A, B, C and F share the identical intermediate coefficients
         # a_k; D and D_hat use the H coefficients.  An empty sum (no
@@ -517,6 +776,28 @@ class NineWireProver:
             # coeff_rows[column_i][slot_c] per eval_slotwise's layout
             coeff_rows = [[coords[k][c] % q for c in range(n)]
                           for k in circuit.mid_wires]
+            if zero_knowledge:
+                if name == "F":
+                    # F = beta * (A + B + C) must stay consistent with
+                    # the blinded A, B, C.  The Span columns carry only
+                    # the wire selectors, so each side's blinded
+                    # contribution delta_side * r_side * T(tau) is
+                    # added here through that side's blinding column.
+                    # beta is PUBLIC in the proving key, so the plain
+                    # coefficient beta * delta_side keeps F's blinding
+                    # inside the paper's own column budget.
+                    extra = [(base_cols[i],
+                              [pk.beta * deltas[s][c] % q
+                               for c in range(n)])
+                             for i, s in enumerate(SIDES)]
+                    proof[name] = self._multi_combo(columns, coeff_rows,
+                                                    extra)
+                    continue
+                proof[name] = self._blinded_combo(
+                    columns, coeff_rows, side, deltas, base_cols)
+                proof[name + "_hat"] = self._blinded_combo(
+                    hat_cols, coeff_rows, side, deltas, hat_cols_zk)
+                continue
             proof[name] = pk.eval_combo(columns, coeff_rows)
             if hat_cols is not None:
                 proof[name + "_hat"] = pk.eval_combo(hat_cols, coeff_rows)

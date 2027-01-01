@@ -651,6 +651,43 @@ def stage_b_once(stack, ring, ct, ctp, expected=None,
 # reporting
 # ---------------------------------------------------------------------------
 
+def _zk_comparison(stack, ring, reps):
+    """ZK vs plain proving on Stage A: same statement and witness,
+    build_proof(zero_knowledge=True) vs default.  UNTIMED by the main
+    figures -- this is a separate reported pass, medians over `reps`
+    fresh builds, each ZK proof validated with the unchanged verifier
+    and each pair checked to actually differ (fresh deltas)."""
+    ct, ctp, _, expected = fresh_pair(stack, ring)
+    d0, d1, d2 = BGVEncryption.tensor_product(ct, ctp, N, ring.q)
+    stmt = {WIRE_ONE: tuple([1 % ring.q] + [0] * (N - 1)),
+            WIRE_C0: tuple(ct[0]), WIRE_C1: tuple(ct[1]),
+            WIRE_C0P: tuple(ctp[0]), WIRE_C1P: tuple(ctp[1]),
+            WIRE_D0: d0, WIRE_D1: d1, WIRE_D2: d2}
+    wit = {WIRE_W: ring.mul(ct[0], ctp[1])}
+    cli_stmt = stage_a_wires(ring, ct, ctp, (tuple(d0), tuple(d1),
+                                             tuple(d2)))
+    prover = stack.sa_prover
+    t_plain, t_zk = [], []
+    for _ in range(reps):
+        t0 = time.perf_counter()
+        plain = prover.build_proof(stmt, wit)
+        t_plain.append(_elapsed(t0))
+        t0 = time.perf_counter()
+        zk = prover.build_proof(stmt, wit, zero_knowledge=True)
+        t_zk.append(_elapsed(t0))
+        ok = session_open_and_verify(stack.sa_vk, cli_stmt,
+                                     parse_proof(serialize_proof(zk),
+                                                 ring.q, ring.n, ENCQ))
+        _check(ok is True, "ZK Stage A proof rejected")
+        _check(plain != zk, "ZK proof identical to the plain proof")
+    print(f"  stage_a proof generation, plain mode:  "
+          f"{_median(t_plain):.4f} s (median of {reps})")
+    print(f"  stage_a proof generation, ZK mode:     "
+          f"{_median(t_zk):.4f} s (median of {reps})")
+    print(f"  every ZK proof verified with the UNCHANGED verifier and "
+          f"differed from the plain proof (fresh deltas)")
+
+
 def _print_samples(samples, keys):
     for k in keys:
         vals = [s[k] for s in samples]
@@ -736,6 +773,9 @@ def main(argv=None):
                     help="also measure the observed H degrees in an "
                          "extra untimed pass and a diagnostic-response "
                          "size sample")
+    ap.add_argument("--zk", action="store_true",
+                    help="also measure the zero-knowledge proving mode "
+                         "vs the plain mode (extra untimed pass)")
     args = ap.parse_args(argv)
     if args.reps < 1:
         ap.error("--reps must be >= 1")
@@ -821,6 +861,11 @@ def main(argv=None):
           f"(checked per rep, same input pair and evaluation key, "
           f"all {n_reps} reps)")
     _print_sizes(sb)
+
+    if args.zk:
+        print("\n## zero-knowledge mode vs plain (extra untimed pass; "
+              "paper Sec. 5.1)")
+        _zk_comparison(stack, ring, args.reps)
 
     if args.diagnostics:
         print("\n## diagnostics (extra untimed passes)")

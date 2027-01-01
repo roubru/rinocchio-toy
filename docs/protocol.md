@@ -91,7 +91,7 @@ multiplication gates:
 
 Exactly **nine proof elements** `{A, Â, B, B̂, C, Ĉ, D, D̂, F}`
 (`PROOF_FIELDS` in
-[../nine_wire_proof.py](../rinocchio/nine_wire_proof.py)) are transmitted — this
+[../rinocchio/nine_wire_proof.py](../rinocchio/nine_wire_proof.py)) are transmitted — this
 count is fixed by the proof layout and **independent of the circuit's
 wire count**: Stage A's 9-wire circuit and Stage B's 181-wire circuit
 both carry nine. `w` is a prover-only *witness* (it splits the cross
@@ -105,6 +105,14 @@ identity `(r_v·V_io + a)(r_w·W_io + b) − (r_y·Y_io + c) = r_y·d·T(tau)`.
 The verifier multiplies the aggregated proof expressions but **never
 recomputes the gates** (`NineWireSession.calls["gate"]` stays 0 — the
 tests instrument this).
+
+The prover also has an optional **zero-knowledge mode**
+(`build_proof(..., zero_knowledge=True)`, paper Sec. 5.1): per-proof
+uniform deltas blind `A`, `B`, `C` and `F` through the `Tblind[side]`
+CRS columns and shift the plaintext quotient `H` to
+`H + δv·W + δw·V + δv·δw·T − δy`. The verifier equations are
+unchanged; the ZK guarantee is computational, not statistical
+([zero_knowledge.md](zero_knowledge.md)).
 
 ### What the raw triple actually decrypts to
 
@@ -136,16 +144,19 @@ figures above come from actual runs.
 `alpha·beta < Q / (2·K·q²·(q·E + q))` with
 
 ```text
-K = len(circuit.mid_wires) + circuit.power_degree() + 2
+K = len(circuit.mid_wires) + 1 + circuit.power_degree() + 5
 ```
 
 where `power_degree() = n_gates + max_quotient_degree() + 1 = 2·gates − 1`
 (computed from the circuit, never hardcoded — there is **no** fixed
-`K = 128`). Verified values on the current checkout: **K = 10** for the
-4-gate Stage-A circuit and **K = 427** for the 146-gate Stage-B circuit
-(134 intermediate wires, `power_degree` 291). This is an implemented
-parameter check (the constructor asserts `alpha_max ≥ 1`), **not a proof
-of a worst-case bound** on every prover combination.
+`K = 128`), and the `+5` slack covers the three zero-knowledge blinder
+columns (one `Tblind[side]` per side, coefficient `δ_side < q`) plus the
+previous `+2` headroom. Verified values on the current checkout:
+**K = 14** for the 4-gate Stage-A circuit and **K = 431** for the
+146-gate Stage-B circuit (134 intermediate wires, `power_degree` 291).
+This is an implemented parameter check (the constructor asserts
+`alpha_max ≥ 1`), **not a proof of a worst-case bound** on every prover
+combination.
 
 One documented mismatch, flagged for separate review: setup assumes
 `|e| ≤ noise_bound = 4` when sizing the window, but the implemented

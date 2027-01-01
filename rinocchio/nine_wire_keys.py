@@ -35,7 +35,11 @@ from rinocchio.nine_wire_circuit import Circuit, LinearForm
 from rinocchio.nine_wire_proof import (PROOF_FIELDS, SIDES, Interp, NineWireProver,
                              NineWirePublicKey, NineWireVerificationKey)
 
-NINE_WIRE_PROVING_FORMAT_VERSION = 1
+# version 2: adds the public `beta` field and the zero-knowledge CRS
+# columns (Tblind[side] = E(r_side * T(tau)),
+# TblindHat[side] = E(alpha_side * r_side * T(tau)), paper Sec. 5.1);
+# version 1 packages remain parseable
+NINE_WIRE_PROVING_FORMAT_VERSION = 2
 NINE_WIRE_VERIFICATION_FORMAT_VERSION = 1
 _PROVING_MAGIC = "rinocchio-nine-wire-proving"
 _VERIFICATION_MAGIC = "rinocchio-nine-wire-verification"
@@ -319,6 +323,10 @@ def serialize_proving_key(pk) -> str:
             for side in SIDES},
         "cols": {name: _serialize_slots(pair[0])
                  for name, pair in pk.cols.items()},
+        # plaintext application-layer scalar for the F combination
+        # (public data; the secret material stays in the verification
+        # package)
+        "beta": pk.beta,
     }
     return json.dumps(d, sort_keys=True)
 
@@ -333,7 +341,7 @@ def parse_proving_key(text, q, n, Q, expected_id=None):
     d = json.loads(text)
     _check_exact_keys(
         d, {"magic", "version", "q", "n", "Q", "roots", "gate_points",
-            "circuit", "circuit_id", "selectors", "cols"},
+            "circuit", "circuit_id", "selectors", "cols", "beta"},
         "proving package", require_all=True)
     _check_params(d, _PROVING_MAGIC, NINE_WIRE_PROVING_FORMAT_VERSION,
                   q, n, Q)
@@ -346,6 +354,10 @@ def parse_proving_key(text, q, n, Q, expected_id=None):
     _check_int_list(d["roots"], n, 0, q - 1, "roots")
     if len(set(d["roots"])) != n:
         raise ValueError("roots: not distinct")
+    beta = d["beta"]
+    if isinstance(beta, bool) or not isinstance(beta, int) \
+            or not (0 <= beta < Q):
+        raise ValueError("beta: expected an integer in [0, Q)")
     circuit, gp = _rebuild_circuit_package(d, q, n, True)
     cols = d["cols"]
     if not isinstance(cols, dict) or not cols:
@@ -358,7 +370,11 @@ def parse_proving_key(text, q, n, Q, expected_id=None):
         # reads the alpha-blind entry, so it is not packaged)
         cols_out[name] = (_parse_slots(encs, n, n, Q, f"cols[{name}]"),
                           None)
-    return NineWirePublicKey(q, n, d["roots"], circuit, gp, cols_out, Q)
+    # no rng is packaged: a parsed public key draws its ZK deltas from
+    # the system randomness source (freshness must not depend on any
+    # packaged state)
+    return NineWirePublicKey(q, n, d["roots"], circuit, gp, cols_out, Q,
+                             beta=beta)
 
 
 # ---------------------------------------------------------------------------

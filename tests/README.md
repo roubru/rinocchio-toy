@@ -16,6 +16,7 @@ excluded with `-m "not slow"`"). Run everything from the repo root.
 | [../tests/test_digit_bridge.py](../tests/test_digit_bridge.py) | Bridge circuit: bit conditions, packed byte equalities, reconstruction, comparator bound |
 | [../tests/test_ring_mult.py](../tests/test_ring_mult.py) | Stage-A ring-multiplication proof: honest accept, decrypt to 5040, random plaintext pairs, tamper rejection (inputs, `d0`/`d1`/`d2`, coefficients, proof elements), bad witness, key-package validation |
 | [../tests/test_nine_wire.py](../tests/test_nine_wire.py) | Nine-element proof: schema/encoding validation, per-coordinate identities, instrumentation vs an independent oracle, work scaling independent of gate count |
+| [../tests/test_zero_knowledge.py](../tests/test_zero_knowledge.py) | Zero-knowledge mode (paper Sec. 5.1): blinded plaintexts vs an independent formula, randomized proofs, unchanged verifier, zero-delta identity, wrong-statement rejection |
 | [../tests/test_stage_b.py](../tests/test_stage_b.py) | Stage B compiler equivalence (ring vs scalar representations, constraint-for-constraint) plus a full-size honest Stage B run |
 | [../tests/test_stage_b_integration.py](../tests/test_stage_b_integration.py) | Stage B end-to-end acceptance: cross-process proof from the public package alone, digit-view recreation, verify-before-decrypt under `-O`, rejection matrix, benchmark-orchestration regression tests |
 

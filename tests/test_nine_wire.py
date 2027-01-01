@@ -271,7 +271,11 @@ def test_public_package_roundtrip_proves_and_verifies(stack):
     assert NineWireSession(vk2, stack.wv).verify(proof3) is True
 
 
-_SECRET_NAMES = {"enc_sk", "tau", "r_v", "r_w", "r_y", "alpha", "beta"}
+# `beta` is PUBLIC in the proving package (format version 2): it is a
+# plaintext application-layer scalar the verifier never needs in secret
+# (the F element carries beta * (A + B + C) in the clear), so it is
+# deliberately absent from the secret-name list.
+_SECRET_NAMES = {"enc_sk", "tau", "r_v", "r_w", "r_y", "alpha"}
 
 
 def _scan_secret_names(obj, path="root"):

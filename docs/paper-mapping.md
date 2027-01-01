@@ -46,8 +46,14 @@ below.
 
 ## What is NOT proved here
 
-- **No zero-knowledge**: the designated verifier decodes all nine proof
-  plaintexts with `sk`.
+- **Zero-knowledge is computational, not statistical**: the ZK mode
+  (Sec. 5.1) blinds the decoded plaintexts with per-proof uniform
+  deltas, but the designated verifier decodes everything with `sk` and
+  can always re-check the identity; indistinguishability holds only
+  against adversaries WITHOUT the verification key, under the
+  Regev encoding's semantic security
+  ([zero_knowledge.md](zero_knowledge.md)). The demos do not enable
+  ZK by default.
 - **Honest-prover only**: no malicious-prover soundness argument; the
   Demo 1 forgery counts (0/200) are empirical checks against
   linear-only attack attempts, not a proof.
